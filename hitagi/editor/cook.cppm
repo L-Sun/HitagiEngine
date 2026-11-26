@@ -64,6 +64,8 @@ struct EditorCookOptions {
 // HTGC binary writers, the cooked output consumed by the runtime (see docs/assets/cooked_binary_format.md).
 auto CookEditorMaterial(const EditorMaterial& material, const EditorCookOptions& options = {}) -> core::Buffer;
 auto CookEditorScene(asset::Scene& scene, EditorCookOptions options = {}) -> core::Buffer;
+auto CookEditorMotion(const asset::MotionDefinition& motion) -> core::Buffer;
+auto SliceAnimationClip(const asset::AnimationClip& source, double start, double end, std::string_view name) -> std::shared_ptr<asset::AnimationClip>;
 
 }  // namespace hitagi
 
@@ -72,6 +74,30 @@ auto CookEditorScene(asset::Scene& scene, EditorCookOptions options = {}) -> cor
 namespace hitagi {
 
 using namespace math;
+
+auto SliceAnimationClip(const asset::AnimationClip& source, double start, double end, std::string_view name) -> std::shared_ptr<asset::AnimationClip> {
+    if (!std::isfinite(start) || !std::isfinite(end) || start < 0 || end <= start || end > source.GetDuration())
+        throw std::invalid_argument("Invalid animation clip range");
+    std::vector<asset::AnimationTrack> tracks;
+    for (const auto& track : source.GetTracks()) {
+        const auto            first = asset::SampleAnimationTrack(track, start, {});
+        const auto            last  = asset::SampleAnimationTrack(track, end, {});
+        asset::AnimationTrack sliced{.target = track.target};
+        const auto            copy = [&](const auto& input, auto& output, const auto& a, const auto& b) {
+            if (input.keys.empty()) return;
+            output.interpolation = input.interpolation;
+            output.keys.push_back({0, a});
+            for (const auto& key : input.keys)
+                if (key.time > start && key.time < end) output.keys.push_back({key.time - start, key.value});
+            output.keys.push_back({end - start, b});
+        };
+        copy(track.positions, sliced.positions, first.position, last.position);
+        copy(track.rotations, sliced.rotations, first.rotation, last.rotation);
+        copy(track.scales, sliced.scales, first.scaling, last.scaling);
+        tracks.push_back(std::move(sliced));
+    }
+    return std::make_shared<asset::AnimationClip>(end - start, std::move(tracks), name);
+}
 
 auto CookedPath(const std::filesystem::path& path, const std::filesystem::path& root) -> std::string {
     if (path.empty()) return {};
@@ -502,6 +528,46 @@ auto BuildCurveRecord(SectionBuilder& blob, std::map<std::vector<double>, asset:
     return record;
 }
 
+auto BuildClipRecord(SectionBuilder& meta, StringTableBuilder& strings, SectionBuilder& blob,
+                     std::map<std::vector<double>, asset::BufferView>& time_arrays,
+                     const asset::AnimationClip&                       clip) -> asset::AnimationClipRecord {
+    std::vector<asset::AnimationTrackRecord> tracks;
+    for (const auto& track : clip.GetTracks()) {
+        std::vector<asset::CurveRecord> curves;
+        if (!track.positions.keys.empty()) curves.emplace_back(BuildCurveRecord(blob, time_arrays, track.positions, asset::CurveProperty::Translation));
+        if (!track.rotations.keys.empty()) curves.emplace_back(BuildCurveRecord(blob, time_arrays, track.rotations, asset::CurveProperty::Rotation));
+        if (!track.scales.keys.empty()) curves.emplace_back(BuildCurveRecord(blob, time_arrays, track.scales, asset::CurveProperty::Scale));
+        tracks.push_back({.target = track.target, .curves = meta.AppendArray(std::span<const asset::CurveRecord>(curves))});
+    }
+    return {.name = strings.Add(clip.GetName()), .duration = clip.GetDuration(), .tracks = meta.AppendArray(std::span<const asset::AnimationTrackRecord>(tracks))};
+}
+
+auto CookEditorMotion(const asset::MotionDefinition& motion) -> core::Buffer {
+    SectionBuilder                                                  meta, blob;
+    StringTableBuilder                                              strings;
+    std::map<std::vector<double>, asset::BufferView>                time_arrays;
+    std::pmr::unordered_map<const asset::AnimationClip*, std::uint32_t> clip_indices;
+    std::pmr::vector<asset::AnimationClipRecord>                    clips;
+    std::pmr::vector<asset::MotionStateRecord>                      states;
+    for (const auto& state : motion.States()) {
+        if (state.root_target == asset::kCookedInvalidIndex)
+            throw std::invalid_argument("Motion root target uses HTGC's reserved sentinel");
+        auto [it, inserted] = clip_indices.emplace(state.clip.get(), static_cast<std::uint32_t>(clips.size()));
+        if (inserted) {
+            if (clips.size() >= asset::kCookedInvalidIndex)
+                throw std::runtime_error("Motion clip count exceeds HTGC index capacity");
+            clips.push_back(BuildClipRecord(meta, strings, blob, time_arrays, *state.clip));
+        }
+        std::pmr::vector<asset::MotionEventRecord> events;
+        for (const auto& e : state.events) events.push_back({.name = strings.Add(e.name), .time = e.time, .duration = e.duration});
+        states.push_back({.name = strings.Add(state.name), .next = strings.Add(state.next), .clip = it->second, .root_target = state.root_target.value_or(asset::kCookedInvalidIndex), .blend = state.blend, .looping = state.looping, .events = meta.AppendArray(std::span<const asset::MotionEventRecord>(events))});
+    }
+    std::pmr::vector<asset::MotionTransitionRecord> edges;
+    for (const auto& e : motion.Transitions()) edges.push_back({.from = strings.Add(e.from), .to = strings.Add(e.to), .blend = e.blend});
+    const asset::MotionRecord root{.name = strings.Add(motion.GetName()), .initial = strings.Add(motion.Initial()), .clips = meta.AppendArray(std::span<const asset::AnimationClipRecord>(clips)), .states = meta.AppendArray(std::span<const asset::MotionStateRecord>(states)), .transitions = meta.AppendArray(std::span<const asset::MotionTransitionRecord>(edges))};
+    return AssembleCookedFile(asset::CookedAssetType::Motion, meta.Append(root), meta, strings, blob);
+}
+
 auto CookEditorScene(asset::Scene& scene, EditorCookOptions options) -> core::Buffer {
     // Enumerate storage rather than cached child lists: newly authored entities
     // and direct parent edits must cook without an animation/transform update.
@@ -518,7 +584,7 @@ auto CookEditorScene(asset::Scene& scene, EditorCookOptions options) -> core::Bu
     StringTableBuilder             strings;
     std::vector<asset::NodeRecord> nodes;
     for (auto entity : entities) {
-        if (entity.Has<asset::AnimationPose>() || entity.Has<asset::RigInstance>())
+        if (entity.Has<asset::AnimationPose>() || entity.Has<asset::RigInstance>() || entity.Has<asset::MotionPlayer>())
             throw std::runtime_error("HTGC does not yet serialize pose producers or animation rigs; keep the runtime binding in the host");
         if (entity.Has<physics::CharacterPhysics>())
             throw std::runtime_error("HTGC does not yet serialize runtime physics rigs; use USD import");
@@ -572,9 +638,9 @@ auto CookEditorScene(asset::Scene& scene, EditorCookOptions options) -> core::Bu
     for (auto entity : entities) {
         const auto node = node_index(entity);
         if (entity.Has<asset::MeshComponent>()) {
-            const auto mesh = entity.Get<asset::MeshComponent>().mesh;
-            const auto mesh_index = intern(assets.meshes, mesh);
-            const auto& overrides = entity.Get<asset::MeshComponent>().material_overrides;
+            const auto  mesh       = entity.Get<asset::MeshComponent>().mesh;
+            const auto  mesh_index = intern(assets.meshes, mesh);
+            const auto& overrides  = entity.Get<asset::MeshComponent>().material_overrides;
             if (overrides.size() > mesh->sub_meshes.size()) throw std::runtime_error("Too many material overrides");
             std::vector<std::uint32_t> material_indices;
             for (const auto& material : overrides)
@@ -632,7 +698,8 @@ auto CookEditorScene(asset::Scene& scene, EditorCookOptions options) -> core::Bu
     for (const auto& skin : skin_assets) {
         std::vector<asset::AffineMatrixRecord> matrices;
         for (const auto& matrix : skin->GetInverseBindMatrices()) {
-            if (matrix[3] != math::vec4f(0, 0, 0, 1)) throw std::runtime_error("Cannot encode a non-affine skin matrix");
+            // Skin already validates affine transforms with inversion-roundoff tolerance.
+            // The compact record canonicalizes the implicit last row to (0,0,0,1).
             asset::AffineMatrixRecord packed;
             for (unsigned row = 0; row < 3; ++row)
                 for (unsigned column = 0; column < 4; ++column)
@@ -643,17 +710,7 @@ auto CookEditorScene(asset::Scene& scene, EditorCookOptions options) -> core::Bu
     }
     std::map<std::vector<double>, asset::BufferView> time_arrays;
     std::vector<asset::AnimationClipRecord>          clips;
-    for (const auto& clip : clip_assets) {
-        std::vector<asset::AnimationTrackRecord> tracks;
-        for (const auto& track : clip->GetTracks()) {
-            std::vector<asset::CurveRecord> curves;
-            if (!track.positions.keys.empty()) curves.emplace_back(BuildCurveRecord(blob, time_arrays, track.positions, asset::CurveProperty::Translation));
-            if (!track.rotations.keys.empty()) curves.emplace_back(BuildCurveRecord(blob, time_arrays, track.rotations, asset::CurveProperty::Rotation));
-            if (!track.scales.keys.empty()) curves.emplace_back(BuildCurveRecord(blob, time_arrays, track.scales, asset::CurveProperty::Scale));
-            tracks.push_back({.target = track.target, .curves = meta.AppendArray(std::span<const asset::CurveRecord>(curves))});
-        }
-        clips.push_back({.name = strings.Add(clip->GetName()), .duration = clip->GetDuration(), .tracks = meta.AppendArray(std::span<const asset::AnimationTrackRecord>(tracks))});
-    }
+    for (const auto& clip : clip_assets) clips.push_back(BuildClipRecord(meta, strings, blob, time_arrays, *clip));
     const asset::SceneRecord root{
         .name           = strings.Add(scene.GetName()),
         .materials      = meta.AppendArray(std::span<const asset::MaterialRecord>(materials)),

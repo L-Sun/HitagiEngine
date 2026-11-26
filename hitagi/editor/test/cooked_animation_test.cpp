@@ -9,17 +9,22 @@ using namespace hitagi::asset;
 using namespace hitagi::math;
 
 TEST(CookedPoseProducerTest, RejectsUnencodedRuntimeBehavior) {
-    Scene scene;
-    auto& entities = scene.GetWorld().GetEntityManager();
-    auto actor = entities.Create(Transform{}, RelationShip{});
-    auto joint = entities.Create(Transform{}, RelationShip(actor));
+    Scene            scene;
+    auto&            entities = scene.GetWorld().GetEntityManager();
+    auto             actor    = entities.Create(Transform{}, RelationShip{});
+    auto             joint    = entities.Create(Transform{}, RelationShip(actor));
     const std::array slots{JointSlot{}};
-    auto layout = std::make_shared<JointLayout>(slots);
+    auto             layout = std::make_shared<JointLayout>(slots);
     const std::array joints{joint};
     actor.Emplace<AnimationPose>(JointBinding(layout, joints, actor));
     EXPECT_THROW(CookEditorScene(scene), std::runtime_error);
     actor.Remove<AnimationPose>();
     actor.Emplace<RigInstance>(std::make_shared<RigDefinition>(layout, RigDesc{}));
+    EXPECT_THROW(CookEditorScene(scene), std::runtime_error);
+    actor.Remove<RigInstance>();
+    auto clip   = std::make_shared<AnimationClip>(1, std::vector<AnimationTrack>{});
+    auto motion = std::make_shared<MotionDefinition>(std::pmr::vector<MotionState>{{.name = "idle", .clip = clip}}, std::pmr::vector<MotionTransition>{}, "idle");
+    actor.Emplace<MotionPlayer>(motion, layout);
     EXPECT_THROW(CookEditorScene(scene), std::runtime_error);
 }
 
@@ -27,7 +32,7 @@ namespace cooked_animation_test {
 // These asset tests intentionally inspect CPU vertices. Rendering tests exercise
 // the default GPU path independently.
 void UpdateCpuReference(ecs::World& world, core::JobSystem& jobs, double dt = 0);
-}
+}  // namespace cooked_animation_test
 
 namespace cooked_animation_test {
 template <typename T>
@@ -180,12 +185,25 @@ TEST_F(CookedAnimationTest, SharedAssetsIndependentInstancesAndHierarchyRoundTri
     Compare(*source, *loaded);
 }
 
+TEST_F(CookedAnimationTest, AcceptedAffineRoundoffSurvivesCooking) {
+    auto  scene         = Fixture();
+    auto  entity        = Find(*scene, "mesh0");
+    auto& skin          = entity.Get<SkinnedMesh>();
+    auto  matrices      = skin.skin->GetInverseBindMatrices() | std::ranges::to<std::vector>();
+    matrices[0][3][3]   = std::nextafter(1.f, 2.f);
+    skin.skin           = std::make_shared<Skin>(matrices);
+    auto       loaded   = manager.LoadCookedScene(CookEditorScene(*scene));
+    const auto restored = Find(*loaded, "mesh0").Get<SkinnedMesh>().skin->GetInverseBindMatrices()[0];
+    EXPECT_EQ(restored[3], vec4f(0, 0, 0, 1));
+    for (unsigned row = 0; row < 3; ++row) EXPECT_EQ(restored[row], matrices[0][row]);
+}
+
 TEST_F(CookedAnimationTest, CompactAffineSparseChannelsAndSharedTimeArrays) {
     auto       source = Fixture();
     auto       data   = CookEditorScene(*source);
     const auto header = Read<CookedFileHeader>(data, 0);
     const auto scene  = Read<SceneRecord>(data, header.meta.offset + header.root_offset);
-    EXPECT_EQ(header.version, 8u);
+    EXPECT_EQ(header.version, 9u);
     EXPECT_EQ(scene.skins.count, 1u);
     EXPECT_EQ(scene.clips.count, 1u);
     EXPECT_EQ(scene.meshes.count, 1u);
@@ -406,4 +424,4 @@ void UpdateCpuReference(ecs::World& world, core::JobSystem& jobs, double dt) {
         entity.Get<asset::SkinnedMesh>().cpu_deformation = true;
     world.Update(jobs, dt);
 }
-}
+}  // namespace cooked_animation_test

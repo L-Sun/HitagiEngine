@@ -101,6 +101,39 @@ static auto ToColor(const pxr::GfVec3f& value, float alpha = 1.0f) noexcept -> C
     return {value[0], value[1], value[2], alpha};
 }
 
+// C = metersPerUnit * R; R maps Z-up (x,y,z) to Y-up (x,z,-y).
+// Change every local coordinate system, not just the scene root: C M C^-1.
+struct StageCoordinates {
+    bool  z_up            = false;
+    float meters_per_unit = 0.01f;
+
+    auto Direction(vec3f value) const noexcept -> vec3f {
+        return z_up ? vec3f(value.x, value.z, -value.y) : value;
+    }
+    auto Position(vec3f value) const noexcept -> vec3f { return Direction(value) * meters_per_unit; }
+    auto Rotation(quatf value) const noexcept -> quatf {
+        const auto axis = Direction(vec3f(value.x, value.y, value.z));
+        return {axis.x, axis.y, axis.z, value.w};
+    }
+    auto Scale(vec3f value) const noexcept -> vec3f {
+        return z_up ? vec3f(value.x, value.z, value.y) : value;
+    }
+    auto BasisRotation() const noexcept -> mat4f {
+        auto rotation = mat4f::identity();
+        if (z_up) {
+            rotation[1] = {0, 0, 1, 0};
+            rotation[2] = {0, -1, 0, 0};
+        }
+        return rotation;
+    }
+    auto Matrix(const mat4f& value) const noexcept -> mat4f {
+        const auto rotation = BasisRotation();
+        auto       result   = rotation * value * transpose(rotation);
+        for (unsigned axis = 0; axis < 3; ++axis) result[axis][3] *= meters_per_unit;
+        return result;
+    }
+};
+
 static auto GetLocalTransform(const pxr::UsdPrim& prim) -> mat4f {
     pxr::GfMatrix4d transform(1.0);
     bool            resets_xform_stack = false;
@@ -362,15 +395,16 @@ static auto BuildMaterialFromUsd(
 }
 
 struct MeshData {
-    VertexArray::Data         attributes;
-    core::Buffer              indices;
-    std::size_t               vertex_count;
-    std::string               name;
-    std::shared_ptr<Material> material;
+    VertexArray::Data               attributes;
+    core::Buffer                    indices;
+    std::size_t                     vertex_count;
+    std::string                     name;
+    std::pmr::vector<Mesh::SubMesh> sub_meshes;
 };
 
 static auto BuildMesh(
     const pxr::UsdGeomMesh&                    usd_mesh,
+    const StageCoordinates&                    coordinates,
     MaterialCache&                             material_cache,
     TextureCache&                              texture_cache,
     const std::filesystem::path&               source_asset,
@@ -403,8 +437,10 @@ static auto BuildMesh(
 
         for (std::size_t i = 0; i < topology.point_indices.size(); ++i) {
             const auto point_index = std::min<std::size_t>(topology.point_indices[i], points.size() - 1);
-            positions[i]           = ToVec3f(points[point_index]);
-            position_cpu[i]        = positions[i];
+            positions[i]           = coordinates.Position(ToVec3f(points[point_index]));
+            // Generate normals before unit conversion so the degeneracy
+            // threshold is independent of the stage's metersPerUnit.
+            position_cpu[i] = ToVec3f(points[point_index]);
         }
     }
 
@@ -427,7 +463,7 @@ static auto BuildMesh(
             auto values                              = data.attributes[VertexAttribute::Normal].Span<VertexDataType<VertexAttribute::Normal>>();
 
             for (std::size_t i = 0; i < topology.point_indices.size(); ++i) {
-                values[i] = ToVec3f(normals[SelectValueIndex(normal_interpolation, topology, i, normals.size())]);
+                values[i] = coordinates.Direction(ToVec3f(normals[SelectValueIndex(normal_interpolation, topology, i, normals.size())]));
             }
         }
     } else {
@@ -436,7 +472,7 @@ static auto BuildMesh(
             data.attributes[VertexAttribute::Normal] = core::Buffer(data.vertex_count * sizeof(VertexDataType<VertexAttribute::Normal>));
             auto values                              = data.attributes[VertexAttribute::Normal].Span<VertexDataType<VertexAttribute::Normal>>();
 
-            std::ranges::copy(computed_normals, values.begin());
+            std::ranges::transform(computed_normals, values.begin(), [&](vec3f normal) { return coordinates.Direction(normal); });
         }
     }
 
@@ -485,8 +521,9 @@ static auto BuildMesh(
         std::iota(values.begin(), values.end(), std::uint32_t{0});
     }
 
-    std::shared_ptr<Material> material;
-    if (const auto usd_material = pxr::UsdShadeMaterialBindingAPI(usd_mesh.GetPrim()).ComputeBoundMaterial(); usd_material) {
+    auto resolve_material = [&](const pxr::UsdPrim& prim) -> std::shared_ptr<Material> {
+        const auto usd_material = pxr::UsdShadeMaterialBindingAPI(prim).ComputeBoundMaterial();
+        if (!usd_material) return {};
         const auto material_key = usd_material.GetPath().GetString();
         auto       iter         = material_cache.find(material_key);
         if (iter == material_cache.end()) {
@@ -495,21 +532,53 @@ static auto BuildMesh(
             if (cook_context) cook_context->SetMaterialSourceInfo(material.material, material.source_info);
             iter = material_cache.emplace(material_key, std::move(material)).first;
         }
-        material = iter->second.material;
+        return iter->second.material;
+    };
+    pxr::UsdShadeMaterialBindingAPI        binding(usd_mesh.GetPrim());
+    const auto                             subsets = binding.GetMaterialBindSubsets();
+    std::vector<std::size_t>               face_slots(face_vertex_counts.size(), 0);
+    std::vector<std::shared_ptr<Material>> materials{resolve_material(usd_mesh.GetPrim())};
+    for (const auto& subset : subsets) {
+        pxr::TfToken      element_type;
+        pxr::VtArray<int> faces;
+        subset.GetElementTypeAttr().Get(&element_type);
+        if (element_type != pxr::UsdGeomTokens->face || !subset.GetIndicesAttr().Get(&faces))
+            throw std::runtime_error("USD material subset must contain face indices: " + subset.GetPath().GetString());
+        const auto slot = materials.size();
+        materials.emplace_back(resolve_material(subset.GetPrim()));
+        for (int face : faces) {
+            if (face < 0 || std::size_t(face) >= face_slots.size() || face_slots[face] != 0)
+                throw std::runtime_error("Overlapping or out-of-range USD material subset: " + subset.GetPath().GetString());
+            face_slots[face] = slot;
+        }
     }
-
-    data.material = std::move(material);
+    if (!subsets.empty() && binding.GetMaterialBindSubsetsFamilyType() == pxr::UsdGeomTokens->partition &&
+        std::ranges::find(face_slots, 0u) != face_slots.end())
+        throw std::runtime_error("Incomplete USD material partition: " + usd_mesh.GetPath().GetString());
+    // Reorder only indices. Expanded vertex attributes and skin weights retain
+    // their original face-corner order, including face-varying UV seams.
+    std::vector<std::vector<std::uint32_t>> groups(materials.size());
+    for (std::size_t i = 0; i < topology.face_indices.size(); ++i)
+        groups[face_slots[topology.face_indices[i]]].emplace_back(static_cast<std::uint32_t>(i));
+    auto        indices = data.indices.Span<std::uint32_t>();
+    std::size_t offset  = 0;
+    for (std::size_t slot = 0; slot < groups.size(); ++slot) {
+        if (groups[slot].empty()) continue;
+        std::ranges::copy(groups[slot], indices.begin() + offset);
+        data.sub_meshes.emplace_back(Mesh::SubMesh{.index_count = groups[slot].size(), .index_offset = offset, .material = materials[slot]});
+        offset += groups[slot].size();
+    }
     return data;
 }
 
-static auto BuildCamera(const pxr::UsdGeomCamera& usd_camera) -> CameraComponent {
+static auto BuildCamera(const pxr::UsdGeomCamera& usd_camera, const StageCoordinates& coordinates) -> CameraComponent {
     auto gf_camera = usd_camera.GetCamera(pxr::UsdTimeCode::Default());
     auto clipping  = gf_camera.GetClippingRange();
 
     return CameraComponent{
         .aspect         = gf_camera.GetAspectRatio() > 0.0f ? gf_camera.GetAspectRatio() : 16.0f / 9.0f,
-        .near_clip      = static_cast<float>(clipping.GetMin()),
-        .far_clip       = static_cast<float>(clipping.GetMax()),
+        .near_clip      = static_cast<float>(clipping.GetMin()) * coordinates.meters_per_unit,
+        .far_clip       = static_cast<float>(clipping.GetMax()) * coordinates.meters_per_unit,
         .horizontal_fov = deg2rad(gf_camera.GetFieldOfView(pxr::GfCamera::FOVHorizontal)),
     };
 }
@@ -547,7 +616,7 @@ static auto UsdResourceKey(const pxr::UsdPrim& prim) -> std::string {
 }
 
 static auto BuildAnimationClip(const pxr::UsdSkelAnimQuery& query, double start, double end, double rate,
-                               AnimationInterpolation interpolation) -> std::shared_ptr<AnimationClip> {
+                               AnimationInterpolation interpolation, const StageCoordinates& coordinates) -> std::shared_ptr<AnimationClip> {
     const auto          order = query.GetJointOrder();
     std::vector<double> samples;
     if (!query.GetJointTransformTimeSamples(&samples)) throw std::runtime_error("Cannot read USD animation samples");
@@ -573,9 +642,9 @@ static auto BuildAnimationClip(const pxr::UsdSkelAnimQuery& query, double start,
         const double time = (sample - start) / rate;
         for (std::size_t i = 0; i < order.size(); ++i) {
             const auto imaginary = rotations[i].GetImaginary();
-            tracks[i].positions.keys.emplace_back(time, ToVec3f(translations[i]));
-            tracks[i].rotations.keys.emplace_back(time, quatf(imaginary[0], imaginary[1], imaginary[2], rotations[i].GetReal()));
-            tracks[i].scales.keys.emplace_back(time, vec3f(float(scales[i][0]), float(scales[i][1]), float(scales[i][2])));
+            tracks[i].positions.keys.emplace_back(time, coordinates.Position(ToVec3f(translations[i])));
+            tracks[i].rotations.keys.emplace_back(time, coordinates.Rotation(quatf(imaginary[0], imaginary[1], imaginary[2], rotations[i].GetReal())));
+            tracks[i].scales.keys.emplace_back(time, coordinates.Scale(vec3f(float(scales[i][0]), float(scales[i][1]), float(scales[i][2]))));
         }
     }
     return std::make_shared<AnimationClip>((end - start) / rate, std::move(tracks), query.GetPrim().GetName().GetString());
@@ -589,7 +658,7 @@ struct ImportedSkeleton {
 
 // USD objects and caches stay inside authoring. The returned scene owns only
 // runtime assets and entity references, and never needs a live UsdStage.
-static void ImportSkeletons(Scene& scene, const std::vector<std::pair<pxr::UsdPrim, ecs::Entity>>& prim_entities, std::unordered_map<ecs::Entity, MeshData>& mesh_data) {
+static void ImportSkeletons(Scene& scene, const std::vector<std::pair<pxr::UsdPrim, ecs::Entity>>& prim_entities, std::unordered_map<ecs::Entity, MeshData>& mesh_data, const StageCoordinates& coordinates) {
     if (prim_entities.empty()) return;
     const auto        stage = prim_entities.front().first.GetStage();
     pxr::UsdSkelCache cache;
@@ -642,13 +711,13 @@ static void ImportSkeletons(Scene& scene, const std::vector<std::pair<pxr::UsdPr
             const auto name = order[i].GetString();
             if (!skeleton.joint_indices.emplace(name, i).second) throw std::runtime_error("Duplicate USD joint: " + name);
             const int parent = query.GetTopology().GetParent(i);
-            skeleton.joints.emplace_back(scene.GetWorld().GetEntityManager().Create(asset::Transform(ToMat4f(local_transforms[i])), asset::RelationShip(parent < 0 ? group : skeleton.joints.at(parent)), asset::MetaInfo(name.substr(name.find_last_of('/') + 1))));
+            skeleton.joints.emplace_back(scene.GetWorld().GetEntityManager().Create(asset::Transform(coordinates.Matrix(ToMat4f(local_transforms[i]))), asset::RelationShip(parent < 0 ? group : skeleton.joints.at(parent)), asset::MetaInfo(name.substr(name.find_last_of('/') + 1))));
         }
         if (const auto& animation = query.GetAnimQuery(); animation && !animation.GetJointOrder().empty()) {
             const auto key  = UsdResourceKey(animation.GetPrim());
             auto&      clip = clips[key];
             if (!clip) clip = BuildAnimationClip(animation, start, end, rate,
-                                                 stage->GetInterpolationType() == pxr::UsdInterpolationTypeHeld ? AnimationInterpolation::Step : AnimationInterpolation::Linear);
+                                                 stage->GetInterpolationType() == pxr::UsdInterpolationTypeHeld ? AnimationInterpolation::Step : AnimationInterpolation::Linear, coordinates);
             entity.Emplace<AnimationPlayer>(clip);
             const auto                      animated_order = animation.GetJointOrder();
             std::unordered_set<std::string> targets;
@@ -664,6 +733,11 @@ static void ImportSkeletons(Scene& scene, const std::vector<std::pair<pxr::UsdPr
     for (auto [prim, entity] : prim_entities) {
         if (prim.GetAttribute(pxr::TfToken("hitagi:spring:joints")))
             throw std::runtime_error("Legacy spring metadata is unsupported; re-export an authored hitagi:rig rig");
+        if (coordinates.z_up || coordinates.meters_per_unit != 1.0f) {
+            for (const auto& attribute : prim.GetAttributes())
+                if (attribute.GetName().GetString().starts_with("hitagi:rig:"))
+                    throw std::runtime_error("USD rigid rig metadata requires a Y-up, meter stage");
+        }
         const auto header = prim.GetAttribute(pxr::TfToken("hitagi:rig:bodies"));
         if (!header) continue;
         const auto found = skeletons.find(prim.GetPath().GetString());
@@ -748,7 +822,7 @@ static void ImportSkeletons(Scene& scene, const std::vector<std::pair<pxr::UsdPr
             const auto bind = ToMat4f(skeleton.bind_transforms[index->second]);
             if (determinant(bind) == 0.0f) throw std::runtime_error("Singular USD bind transform: " + path);
             // Column-vector equivalent of USD's geomBind * inverse(bind).
-            inverse_bind.emplace_back(inverse(bind) * ToMat4f(geom_bind));
+            inverse_bind.emplace_back(coordinates.Matrix(inverse(bind) * ToMat4f(geom_bind)));
         }
         if (joints.empty()) throw std::runtime_error("USD skin has an empty joint palette: " + path);
         const pxr::UsdGeomMesh     usd_mesh(prim);
@@ -870,6 +944,18 @@ auto UsdSceneImporter::Import(
         return nullptr;
     }
 
+    // Match USD's fallback metadata without extending the interop ABI surface.
+    pxr::TfToken up_axis("Y");
+    double       meters_per_unit = 0.01;
+    stage->GetMetadata(pxr::TfToken("upAxis"), &up_axis);
+    stage->GetMetadata(pxr::TfToken("metersPerUnit"), &meters_per_unit);
+    if (up_axis != pxr::TfToken("Y") && up_axis != pxr::TfToken("Z"))
+        throw std::runtime_error("USD upAxis must be Y or Z");
+    if (!std::isfinite(meters_per_unit) || meters_per_unit <= 0 ||
+        !std::isfinite(static_cast<float>(meters_per_unit)) || static_cast<float>(meters_per_unit) == 0)
+        throw std::runtime_error("USD metersPerUnit must be finite and positive");
+    const StageCoordinates coordinates{.z_up = up_axis == pxr::TfToken("Z"), .meters_per_unit = static_cast<float>(meters_per_unit)};
+
     auto                                              scene = std::make_shared<Scene>(path.stem().string());
     MaterialCache                                     material_cache;
     TextureCache                                      texture_cache;
@@ -880,18 +966,23 @@ auto UsdSceneImporter::Import(
     std::function<void(const pxr::UsdPrim&, ecs::Entity)> convert = [&](const pxr::UsdPrim& prim, ecs::Entity parent) {
         if (!prim || !prim.IsActive() || prim.IsAbstract()) return;
 
-        const auto local_transform = GetLocalTransform(prim);
-        const auto name            = prim.GetName().GetString();
+        auto local_transform = coordinates.Matrix(GetLocalTransform(prim));
+        // Cameras/lights keep their schema-local -Z forward / +Y up axes.
+        // Cancel a parent's optical basis for children, then apply this node's.
+        const auto optical = [](const pxr::UsdPrim& node) { return node && (node.IsA<pxr::UsdGeomCamera>() || IsUsdLight(node)); };
+        if (parent && optical(prim.GetParent())) local_transform = transpose(coordinates.BasisRotation()) * local_transform;
+        if (optical(prim)) local_transform = local_transform * coordinates.BasisRotation();
+        const auto name = prim.GetName().GetString();
 
         auto entity = scene->GetWorld().GetEntityManager().Create(
             Transform(local_transform), RelationShip(parent), MetaInfo(name));
         if (prim.IsA<pxr::UsdGeomMesh>()) {
-            auto mesh = BuildMesh(pxr::UsdGeomMesh(prim), material_cache, texture_cache, path, logger, m_MaterialProcessor, m_CookContext);
+            auto mesh = BuildMesh(pxr::UsdGeomMesh(prim), coordinates, material_cache, texture_cache, path, logger, m_MaterialProcessor, m_CookContext);
             if (mesh) {
                 mesh_data.emplace(entity, std::move(*mesh));
             }
         } else if (prim.IsA<pxr::UsdGeomCamera>()) {
-            entity.Emplace<CameraComponent>(BuildCamera(pxr::UsdGeomCamera(prim)));
+            entity.Emplace<CameraComponent>(BuildCamera(pxr::UsdGeomCamera(prim), coordinates));
         } else if (IsUsdLight(prim)) {
             entity.Emplace<LightComponent>(BuildLight(prim));
         }
@@ -906,17 +997,20 @@ auto UsdSceneImporter::Import(
         for (const auto& prim : stage->GetPseudoRoot().GetChildren()) convert(prim, {});
     }
 
-    ImportSkeletons(*scene, prim_entities, mesh_data);
+    ImportSkeletons(*scene, prim_entities, mesh_data, coordinates);
     // Publish once, after inherited skin influences and materials are resolved.
     std::unordered_map<std::string, std::vector<std::shared_ptr<Mesh>>> meshes;
     for (auto [prim, entity] : prim_entities) {
         const auto found = mesh_data.find(entity);
         if (found == mesh_data.end()) continue;
         auto& data = found->second;
-        if (!data.material && m_MaterialGetter) data.material = m_MaterialGetter({});
+        for (auto& sub_mesh : data.sub_meshes)
+            if (!sub_mesh.material && m_MaterialGetter) sub_mesh.material = m_MaterialGetter({});
         auto&      candidates = meshes[UsdResourceKey(prim)];
         const auto shared     = std::ranges::find_if(candidates, [&](const std::shared_ptr<Mesh>& mesh) {
-            if (mesh->vertices->Size() != data.vertex_count || mesh->sub_meshes.front().material != data.material ||
+            if (mesh->vertices->Size() != data.vertex_count || !std::ranges::equal(mesh->sub_meshes, data.sub_meshes, [](const auto& a, const auto& b) {
+                    return a.index_count == b.index_count && a.index_offset == b.index_offset && a.vertex_offset == b.vertex_offset && a.material == b.material;
+                }) ||
                 !std::ranges::equal(mesh->indices->GetIndexData().cpu_buffer.Span<const std::byte>(), data.indices.Span<const std::byte>())) return false;
             bool equal = true;
             magic_enum::enum_for_each<VertexAttribute>([&](VertexAttribute attr) {
@@ -928,7 +1022,7 @@ auto UsdSceneImporter::Import(
             });
             return equal;
         });
-        auto       mesh       = shared != candidates.end() ? *shared : candidates.emplace_back(std::make_shared<Mesh>(std::make_shared<VertexArray>(data.vertex_count, std::move(data.attributes), data.name + "-vertices"), std::make_shared<IndexArray>(IndexType::UINT32, std::move(data.indices), data.name + "-indices"), std::pmr::vector<Mesh::SubMesh>{{.index_count = data.vertex_count, .material = data.material}}, data.name));
+        auto       mesh       = shared != candidates.end() ? *shared : candidates.emplace_back(std::make_shared<Mesh>(std::make_shared<VertexArray>(data.vertex_count, std::move(data.attributes), data.name + "-vertices"), std::make_shared<IndexArray>(IndexType::UINT32, std::move(data.indices), data.name + "-indices"), std::move(data.sub_meshes), data.name));
         entity.Emplace<MeshComponent>(std::move(mesh));
     }
     if (!scene->GetWorld().GetEntityManager().GetEntities<physics::CharacterPhysics>().empty())

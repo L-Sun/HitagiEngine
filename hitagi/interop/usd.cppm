@@ -18,6 +18,7 @@ module;
 #include <pxr/usd/usd/timeCode.h>
 #include <pxr/usd/usdGeom/camera.h>
 #include <pxr/usd/usdGeom/mesh.h>
+#include <pxr/usd/usdGeom/subset.h>
 #include <pxr/usd/usdGeom/primvarsAPI.h>
 #include <pxr/usd/usdGeom/tokens.h>
 #include <pxr/usd/usdGeom/xformable.h>
@@ -61,6 +62,7 @@ using ::PXR_INTERNAL_NS::TfTokenVector;
 using ::PXR_INTERNAL_NS::UsdGeomCamera;
 using ::PXR_INTERNAL_NS::UsdGeomMesh;
 using ::PXR_INTERNAL_NS::UsdGeomPrimvarsAPI;
+using ::PXR_INTERNAL_NS::UsdGeomSubset;
 using ::PXR_INTERNAL_NS::UsdGeomTokens;
 using ::PXR_INTERNAL_NS::UsdGeomXformable;
 using ::PXR_INTERNAL_NS::UsdInterpolationTypeHeld;

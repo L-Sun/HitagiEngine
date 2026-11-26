@@ -5,6 +5,7 @@
     endTimeCode = 48
     timeCodesPerSecond = 24
     framesPerSecond = 60
+    metersPerUnit = 1
     upAxis = "Y"
 )
 

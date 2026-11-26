@@ -15,7 +15,7 @@ void UpdateCpuReference(ecs::World& world, core::JobSystem& jobs, double dt = 0)
         entity.Get<asset::SkinnedMesh>().cpu_deformation = true;
     world.Update(jobs, dt);
 }
-}
+}  // namespace usd_skel_test
 
 namespace usd_skel_test {
 auto MeshNamed(const asset::Scene& scene, std::string_view name, std::string_view parent) -> ecs::Entity {
@@ -37,7 +37,12 @@ auto Write(std::string_view name, std::string_view source) -> std::filesystem::p
 
 auto Source() -> std::string {
     std::ifstream file("examples/usd-viewer/assets/skinned.usda");
-    return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    std::string   source{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    // This legacy fixture's numeric assertions use meters. Keep that explicit
+    // even before the example asset itself is migrated to authored units.
+    if (source.find("metersPerUnit") == std::string::npos)
+        source.insert(source.find("upAxis"), "metersPerUnit = 1\n    ");
+    return source;
 }
 
 void Replace(std::string& source, std::string_view from, std::string_view to) {
@@ -108,7 +113,7 @@ TEST(UsdRigImportTest, RejectsRemovedSpringPrototypeMetadata) {
 
 TEST(UsdSkelImportTest, NativeInstancesShareMeshAndMatchUsdReferenceDeformation) {
     core::JobSystem jobs;
-    const auto      path  = std::filesystem::path("examples/usd-viewer/assets/skinned.usda");
+    const auto      path  = usd_skel_test::Write("usd-skel-meters.usda", usd_skel_test::Source());
     const auto      scene = UsdSceneImporter{}.Import(jobs, path);
     ASSERT_TRUE(scene);
     ASSERT_EQ(scene->GetWorld().GetEntityManager().GetEntities<asset::MeshComponent>().size(), 4u);
@@ -262,7 +267,7 @@ TEST(UsdSkelImportTest, CookedRoundTripRetainsDifferentClipsAndSharedMeshBinding
     core::IOService     files;
     core::JobSystem     jobs;
     asset::AssetService manager(files, jobs, "assets");
-    auto                source = UsdSceneImporter{}.Import(jobs, "examples/usd-viewer/assets/skinned.usda");
+    auto                source = UsdSceneImporter{}.Import(jobs, usd_skel_test::Write("usd-skel-cook-meters.usda", usd_skel_test::Source()));
     const auto          cooked = CookEditorScene(*source);
     const auto          path   = std::filesystem::path("temp/htgc/skinned.hcscene");
     std::filesystem::create_directories(path.parent_path());
@@ -293,4 +298,81 @@ TEST(UsdSkelImportTest, CookedRoundTripRetainsDifferentClipsAndSharedMeshBinding
                 for (unsigned k = 0; k < 3; ++k) EXPECT_NEAR(a[i][k], b[i][k], 1e-5f);
         }
     }
+}
+
+namespace usd_skel_test {
+auto MaterialSubsetSource() -> std::string {
+    return R"(#usda 1.0
+def Xform "World" {
+    def Material "Blade" {
+        token outputs:surface.connect = </World/Blade/Surface.outputs:surface>
+        def Shader "Surface" {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.8,0.8,0.8)
+            token outputs:surface
+        }
+    }
+    def Material "Grip" {
+        token outputs:surface.connect = </World/Grip/Surface.outputs:surface>
+        def Shader "Surface" {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.2,0.1,0.05)
+            token outputs:surface
+        }
+    }
+    def Mesh "Sword" {
+        point3f[] points = [(0,0,0), (1,0,0), (1,1,0), (0,1,0), (0,2,0), (1,2,0)]
+        int[] faceVertexCounts = [4,3,3]
+        int[] faceVertexIndices = [0,1,2,3, 3,2,4, 2,5,4]
+        rel material:binding = </World/Grip>
+        def GeomSubset "BladeFaces" {
+            uniform token elementType = "face"
+            uniform token familyName = "materialBind"
+            int[] indices = [0,2]
+            rel material:binding = </World/Blade>
+        }
+    }
+}
+)";
+}
+}  // namespace usd_skel_test
+
+TEST(UsdSkelImportTest, FaceMaterialSubsetsPreserveTriangulationAndFallbackFaces) {
+    core::JobSystem  jobs;
+    UsdSceneImporter importer;
+    const auto       path  = usd_skel_test::Write("usd-material-subsets.usda", usd_skel_test::MaterialSubsetSource());
+    const auto       scene = importer.Import(jobs, path);
+    ASSERT_TRUE(scene);
+    const auto entity = usd_skel_test::MeshNamed(*scene, "Sword", "World");
+    ASSERT_TRUE(entity);
+    const auto mesh = entity.Get<asset::MeshComponent>().mesh;
+    ASSERT_EQ(mesh->sub_meshes.size(), 2u);
+    EXPECT_EQ(mesh->vertices->Size(), 12u);
+    const auto& fallback = mesh->sub_meshes[0];
+    const auto& blade    = mesh->sub_meshes[1];
+    EXPECT_EQ(fallback.index_count, 3u);
+    EXPECT_EQ(fallback.index_offset, 0u);
+    EXPECT_EQ(blade.index_count, 9u);
+    EXPECT_EQ(blade.index_offset, 3u);
+    ASSERT_TRUE(fallback.material);
+    ASSERT_TRUE(blade.material);
+    EXPECT_NE(fallback.material, blade.material);
+    const auto                          indices = mesh->indices->GetIndexData().cpu_buffer.Span<const std::uint32_t>();
+    const std::array<std::uint32_t, 12> expected{6, 7, 8, 0, 1, 2, 3, 4, 5, 9, 10, 11};
+    EXPECT_TRUE(std::ranges::equal(indices, expected));
+}
+
+TEST(UsdSkelImportTest, InvalidMaterialSubsetsAreRejected) {
+    core::JobSystem  jobs;
+    UsdSceneImporter importer;
+    for (const auto invalid : {"[0,0]", "[-1]", "[3]"}) {
+        auto source = usd_skel_test::MaterialSubsetSource();
+        usd_skel_test::Replace(source, "[0,2]", invalid);
+        const auto path = usd_skel_test::Write("usd-invalid-material-subset.usda", source);
+        EXPECT_THROW(importer.Import(jobs, path), std::runtime_error);
+    }
+    auto source = usd_skel_test::MaterialSubsetSource();
+    usd_skel_test::Replace(source, "def Mesh \"Sword\" {", "def Mesh \"Sword\" {\n uniform token subsetFamily:materialBind:familyType = \"partition\"");
+    const auto path = usd_skel_test::Write("usd-incomplete-material-partition.usda", source);
+    EXPECT_THROW(importer.Import(jobs, path), std::runtime_error);
 }
