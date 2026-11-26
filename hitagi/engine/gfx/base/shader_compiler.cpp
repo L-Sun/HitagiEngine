@@ -7,6 +7,7 @@ import core;
 import :types;
 import :gpu_resource;
 import :utils;
+import :shader_layout;
 
 namespace hitagi::gfx {
 namespace sl = interop::slang;
@@ -43,6 +44,10 @@ public:
         std::string_view                  entry,
         ShaderType                        stage,
         std::span<const std::pmr::string> specialization_types = {}) const -> CompiledShader;
+
+    // Reflect the scalar storage layout used by ByteAddressBuffer.Load<T>.
+    // This is not a constant-buffer or target-default structured-buffer layout.
+    auto ReflectStorageStruct(std::string_view name) const -> ShaderStructLayout;
 
 private:
     friend class ShaderCompiler;
@@ -257,6 +262,35 @@ auto ShaderProgram::Link(std::string_view entry, ShaderType stage,
     status = composed->link(linked.writeRef(), diagnostics.writeRef());
     m_State->Check(status, diagnostics, "link " + entry_name);
     return linked;
+}
+
+auto ShaderProgram::ReflectStorageStruct(std::string_view name) const -> ShaderStructLayout {
+    std::scoped_lock                      lock(m_State->mutex);
+    SlangPtr<sl::IBlob>                   diagnostics;
+    SlangPtr<sl::IComponentType>          composed;
+    std::pmr::vector<sl::IComponentType*> components(m_Modules.begin(), m_Modules.end());
+    m_State->Check(m_Session->createCompositeComponentType(components.data(), components.size(), composed.writeRef(), diagnostics.writeRef()), diagnostics, "compose storage reflection");
+    auto*                  reflection = composed->getLayout();
+    const std::pmr::string type_name(name);
+    auto*                  type = reflection->findTypeByName(type_name.c_str());
+    if (!type || type->getKind() != sl::TypeReflection::Kind::Struct)
+        throw std::invalid_argument(std::format("Shader struct {} not found or is not a struct", name));
+    // Reflect an explicitly scalar pointee: Slang 2026.17 ignores the layout
+    // argument of StructuredBuffer during reflection on SPIR-V targets.
+    // Pointee scalar layout matches ByteAddressBuffer.Load<T>, including float3
+    // and nested arrays, without changing the program's compilation options.
+    const auto pointer_name   = std::format("Ptr<{}, Access.Read, AddressSpace.Device, ScalarDataLayout>", name);
+    auto*      pointer_type   = reflection->findTypeByName(pointer_name.c_str());
+    auto*      pointer_layout = pointer_type ? reflection->getTypeLayout(pointer_type) : nullptr;
+    auto*      layout         = pointer_layout ? pointer_layout->getElementTypeLayout() : nullptr;
+    if (!layout)
+        throw std::invalid_argument(std::format("Shader struct {} has no scalar storage layout", name));
+    ShaderStructLayout result{.name = type_name, .size = layout->getSize(), .stride = layout->getStride()};
+    for (unsigned i = 0; i < layout->getFieldCount(); ++i) {
+        auto* field = layout->getFieldByIndex(i);
+        result.fields.emplace_back(ShaderFieldLayout{.name = field->getName(), .offset = field->getOffset(), .size = field->getTypeLayout()->getSize()});
+    }
+    return result;
 }
 
 auto ShaderProgram::Compile(std::string_view entry, ShaderType stage,

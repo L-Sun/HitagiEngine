@@ -526,9 +526,15 @@ DX12RenderPipeline::DX12RenderPipeline(ID3D12Device& device, ID3D12RootSignature
         }
     }
 
+    const bool has_color = m_Desc.render_format != Format::UNKNOWN;
+    const bool has_depth = m_Desc.depth_stencil_format != Format::UNKNOWN;
+    if (!has_color && !has_depth) {
+        throw std::invalid_argument("DX12 render pipeline requires at least a color or depth-stencil format");
+    }
+
     const auto d3d_input_layout = to_d3d_input_layout(m_Desc.vertex_input_layout);
 
-    const D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_desc{
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_desc{
         .pRootSignature        = &root_signature,
         .VS                    = vs,
         .PS                    = ps,
@@ -539,14 +545,14 @@ DX12RenderPipeline::DX12RenderPipeline(ID3D12Device& device, ID3D12RootSignature
         .DepthStencilState     = to_d3d_depth_stencil_state(m_Desc.depth_stencil_state),
         .InputLayout           = d3d_input_layout.desc,
         .PrimitiveTopologyType = to_d3d_primitive_topology_type(m_Desc.assembly_state.primitive),
-        .NumRenderTargets      = 1,
-        .RTVFormats            = {
-            to_dxgi_format(m_Desc.render_format),
-        },
-        .DSVFormat  = to_dxgi_format(m_Desc.depth_stencil_format),
-        .SampleDesc = {.Count = 1, .Quality = 0},
-        .NodeMask   = 0,
+        .NumRenderTargets      = has_color ? 1u : 0u,
+        .DSVFormat             = to_dxgi_format(m_Desc.depth_stencil_format),
+        .SampleDesc            = {.Count = 1, .Quality = 0},
+        .NodeMask              = 0,
     };
+    if (has_color) {
+        pso_desc.RTVFormats[0] = to_dxgi_format(m_Desc.render_format);
+    }
 
     if (interop::failed(device.CreateGraphicsPipelineState(&pso_desc, IID_PPV_ARGS(&pipeline)))) {
         const auto error_message = fmt::format(

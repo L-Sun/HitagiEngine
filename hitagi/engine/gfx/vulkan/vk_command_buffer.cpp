@@ -35,7 +35,8 @@ public:
         std::span<const GPUBufferBarrier> buffer_barriers  = {},
         std::span<const TextureBarrier>   texture_barriers = {}) final;
 
-    void BeginRendering(TextureView&                     render_target,
+    using GraphicsCommandContext::BeginRendering;
+    void BeginRendering(utils::optional_ref<TextureView> render_target,
                         utils::optional_ref<TextureView> depth_stencil       = {},
                         bool                             clear_render_target = false,
                         bool                             clear_depth_stencil = false) final;
@@ -371,25 +372,37 @@ void VulkanGraphicsCommandBuffer::End() {
     m_RecordingLock.unlock();
 }
 
-void VulkanGraphicsCommandBuffer::BeginRendering(TextureView& render_target, utils::optional_ref<TextureView> depth_stencil, bool clear_render_target, bool clear_depth_stencil) {
-    auto& color_attachment_texture     = *render_target.GetDesc().texture;
-    auto& vk_color_attachment_view     = static_cast<VulkanTextureView&>(render_target);
-    auto& vk_color_attachment_image    = static_cast<VulkanImage&>(color_attachment_texture);
+void VulkanGraphicsCommandBuffer::BeginRendering(utils::optional_ref<TextureView> render_target, utils::optional_ref<TextureView> depth_stencil, bool clear_render_target, bool clear_depth_stencil) {
+    if (!render_target.has_value() && !depth_stencil.has_value()) {
+        throw std::invalid_argument("BeginRendering requires at least a render target or depth-stencil view");
+    }
 
     vk::RenderingAttachmentInfo color_attachment, depth_attachment, stencil_attachment;
+    std::uint32_t               area_width = 0, area_height = 0;
 
-    color_attachment = {
-        .imageView   = *vk_color_attachment_view.image_view.value(),
-        .imageLayout = to_vk_image_layout(color_attachment_texture.GetCurrentLayout()),
-        .loadOp      = clear_render_target && color_attachment_texture.GetDesc().clear_value ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad,
-        .storeOp     = vk::AttachmentStoreOp::eStore,
-        .clearValue  = clear_render_target && color_attachment_texture.GetDesc().clear_value
-                           ? to_vk_clear_value(color_attachment_texture.GetDesc().clear_value.value())
-                           : vk::ClearValue{},
-    };
+    if (render_target.has_value()) {
+        auto& color_attachment_texture  = *render_target->get().GetDesc().texture;
+        auto& vk_color_attachment_view  = static_cast<VulkanTextureView&>(render_target->get());
+        auto& vk_color_attachment_image = static_cast<VulkanImage&>(color_attachment_texture);
+        area_width                      = vk_color_attachment_image.GetDesc().width;
+        area_height                     = vk_color_attachment_image.GetDesc().height;
+        color_attachment                = {
+            .imageView   = *vk_color_attachment_view.image_view.value(),
+            .imageLayout = to_vk_image_layout(color_attachment_texture.GetCurrentLayout()),
+            .loadOp      = clear_render_target && color_attachment_texture.GetDesc().clear_value ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad,
+            .storeOp     = vk::AttachmentStoreOp::eStore,
+            .clearValue  = clear_render_target && color_attachment_texture.GetDesc().clear_value
+                               ? to_vk_clear_value(color_attachment_texture.GetDesc().clear_value.value())
+                               : vk::ClearValue{},
+        };
+    }
     if (depth_stencil.has_value()) {
         auto& depth_stencil_texture = *depth_stencil->get().GetDesc().texture;
         auto& vk_depth_stencil_view = static_cast<VulkanTextureView&>(depth_stencil->get());
+        if (!render_target.has_value()) {
+            area_width  = depth_stencil_texture.GetDesc().width;
+            area_height = depth_stencil_texture.GetDesc().height;
+        }
         depth_attachment            = {
             .imageView   = *vk_depth_stencil_view.image_view.value(),
             .imageLayout = to_vk_image_layout(depth_stencil_texture.GetCurrentLayout()),
@@ -421,13 +434,13 @@ void VulkanGraphicsCommandBuffer::BeginRendering(TextureView& render_target, uti
         .renderArea = {
             .offset = {.x = 0, .y = 0},
             .extent = {
-                .width  = vk_color_attachment_image.GetDesc().width,
-                .height = vk_color_attachment_image.GetDesc().height,
+                .width  = area_width,
+                .height = area_height,
             },
         },
         .layerCount           = 1,
-        .colorAttachmentCount = 1,
-        .pColorAttachments    = &color_attachment,
+        .colorAttachmentCount = render_target.has_value() ? 1u : 0u,
+        .pColorAttachments    = render_target.has_value() ? &color_attachment : nullptr,
         .pDepthAttachment     = &depth_attachment,
         .pStencilAttachment   = &stencil_attachment,
     });

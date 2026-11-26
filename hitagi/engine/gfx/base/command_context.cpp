@@ -38,10 +38,16 @@ class GraphicsCommandContext : public CommandContext {
 public:
     static auto Create(Device& device, CommandQueues& queues, BindlessUtils& bindings, std::string_view name = "") -> std::shared_ptr<GraphicsCommandContext>;
 
-    virtual void BeginRendering(TextureView&                     render_target,
+    virtual void BeginRendering(utils::optional_ref<TextureView> render_target,
                                 utils::optional_ref<TextureView> depth_stencil       = {},
                                 bool                             clear_render_target = false,
                                 bool                             clear_depth_stencil = false) = 0;
+    void BeginRendering(TextureView&                     render_target,
+                        utils::optional_ref<TextureView> depth_stencil       = {},
+                        bool                             clear_render_target = false,
+                        bool                             clear_depth_stencil = false) {
+        BeginRendering(utils::make_optional_ref(render_target), depth_stencil, clear_render_target, clear_depth_stencil);
+    }
     virtual void EndRendering()                                                               = 0;
 
     virtual void SetPipeline(const RenderPipeline& pipeline) = 0;

@@ -27,7 +27,7 @@ class RenderGraph {
 public:
     friend class DependencyGraph;
 
-    RenderGraph(gfx::Device& device, gfx::CommandQueues& queues, gfx::BindlessUtils& bindings, std::string_view name = "RenderGraph");
+    RenderGraph(gfx::Device& device, gfx::CommandQueues& queues, gfx::BindlessUtils& bindings, std::string_view name = "RenderGraph", std::size_t max_frames_in_flight = 2);
     ~RenderGraph();
 
     auto Import(std::shared_ptr<gfx::GPUBuffer> buffer, std::string_view name = "") noexcept -> GPUBufferHandle;
@@ -59,6 +59,8 @@ public:
 
     bool Compile();
     auto Execute() -> std::uint64_t;
+    void ReclaimCompleted();
+    void WaitIdle();
     void ClearImportedResources() noexcept;
 
     inline auto& GetDevice() const noexcept { return m_Device; }
@@ -111,10 +113,8 @@ private:
     template <RenderGraphNode::Type T>
     auto GetHandle(std::string_view name) const noexcept;
 
-    void RetireNodesFromPassNode(PassNode* pass_node, const FenceValue& fence_value) noexcept;
-    void RetireNodes() noexcept;
+    void AcquireFrameSlot();
     void Reset() noexcept;
-    void ClearTransientResources() noexcept;
 
     auto AcquireTransientBuffer(const gfx::GPUBufferDesc& desc) -> std::shared_ptr<gfx::GPUBuffer>;
     auto AcquireTransientTexture(const gfx::TextureDesc& desc) -> std::shared_ptr<gfx::Texture>;
@@ -145,11 +145,12 @@ private:
 
     utils::EnumArray<FenceValue, gfx::CommandType> m_Fences;
 
-    struct RetiredNode {
-        std::shared_ptr<RenderGraphNode> node;
-        FenceValue                       last_fence_value;
+    struct SubmittedFrame {
+        utils::EnumArray<FenceValue, gfx::CommandType> fences;
+        std::pmr::vector<std::shared_ptr<RenderGraphNode>> nodes;
     };
-    std::pmr::deque<RetiredNode> m_RetiredNodes;
+    std::pmr::deque<SubmittedFrame> m_SubmittedFrames;
+    const std::size_t m_MaxFramesInFlight;
 
     struct LayerProfile {
         double record_ms = 0.0;
@@ -687,8 +688,8 @@ auto RenderPassBuilder::Finish() noexcept -> RenderPassHandle {
         if (!pass->m_Executor) {
             Invalidate("Finish render pass failed: executor is not set");
         }
-        if (!pass->m_RenderTarget) {
-            Invalidate("Finish render pass failed: render target is not set");
+        if (!pass->m_RenderTarget && !pass->m_DepthStencil) {
+            Invalidate("Finish render pass failed: render target or depth-stencil is not set");
         }
     }
     if (m_Invalid) return {};
@@ -806,8 +807,9 @@ void PresentPassBuilder::Finish() noexcept {
     m_RenderGraph.m_PresentPassNode = pass;
 }
 
-RenderGraph::RenderGraph(gfx::Device& device, gfx::CommandQueues& queues, gfx::BindlessUtils& bindings, std::string_view name)
-    : m_Device(device), m_Queues(queues), m_Bindings(bindings), m_Name(name), m_Logger(utils::try_create_logger(std::format("RenderGraph{}", utils::add_parentheses(name)))) {
+RenderGraph::RenderGraph(gfx::Device& device, gfx::CommandQueues& queues, gfx::BindlessUtils& bindings, std::string_view name, std::size_t max_frames_in_flight)
+    : m_Device(device), m_Queues(queues), m_Bindings(bindings), m_Name(name), m_Logger(utils::try_create_logger(std::format("RenderGraph{}", utils::add_parentheses(name)))), m_MaxFramesInFlight(max_frames_in_flight) {
+    if (max_frames_in_flight == 0) throw std::invalid_argument("max_frames_in_flight must be positive");
     m_Fences[gfx::CommandType::Graphics] = {
         .fence      = hitagi::gfx::Fence::Create(m_Device, 0, "[RG] Render Fence"),
         .last_value = 0,
@@ -823,7 +825,7 @@ RenderGraph::RenderGraph(gfx::Device& device, gfx::CommandQueues& queues, gfx::B
 }
 
 RenderGraph::~RenderGraph() {
-    m_Queues.WaitIdle();
+    WaitIdle();
 }
 
 auto RenderGraph::ImportResource(std::shared_ptr<gfx::Resource> resource, std::string_view name) noexcept -> std::size_t {
@@ -1166,6 +1168,9 @@ bool RenderGraph::Compile() {
         m_ExecuteLayers.clear();
         return false;
     }
+    // Compilation allocates physical resources, so retire the oldest frame
+    // before taking resources from the pool, not just before submission.
+    AcquireFrameSlot();
     for (auto* node : essential_nodes) node->Initialize();
 
     m_Compiled = true;
@@ -1188,88 +1193,98 @@ auto RenderGraph::Execute() -> std::uint64_t {
         });
     });
 
-    m_LastLayerProfiles.clear();
-    m_LastLayerProfiles.reserve(m_ExecuteLayers.size());
+    AcquireFrameSlot();
+    if (!has_executable_passes) {
+        m_LastLayerProfiles.clear();
+        Reset();
+        return m_FrameIndex++;
+    }
 
-    for (std::size_t layer_index = 0; layer_index < m_ExecuteLayers.size(); ++layer_index) {
-        const auto& execute_layer = m_ExecuteLayers[layer_index];
-        auto&       layer_profile = m_LastLayerProfiles.emplace_back();
+    // Allocate retention before submitting anything. A complete frame owns all
+    // contexts, access views and resources until every queue has finished.
+    auto& frame = m_SubmittedFrames.emplace_back(SubmittedFrame{.fences = m_Fences, .nodes = m_Nodes});
 
-        std::pmr::vector<PassNode*> layer_pass_nodes;
-        for (const auto& pass_nodes : execute_layer) {
-            layer_pass_nodes.insert(layer_pass_nodes.end(), pass_nodes.begin(), pass_nodes.end());
-        }
+    try {
+        m_LastLayerProfiles.clear();
+        m_LastLayerProfiles.reserve(m_ExecuteLayers.size());
 
-        const auto record_start = std::chrono::steady_clock::now();
-        if (!layer_pass_nodes.empty()) {
-            ZoneScopedN("RenderGraph Record Layer");
-            const auto layer_name = std::format("Layer {}", layer_index);
-            ZoneText(layer_name.data(), layer_name.size());
+        for (std::size_t layer_index = 0; layer_index < m_ExecuteLayers.size(); ++layer_index) {
+            const auto& execute_layer = m_ExecuteLayers[layer_index];
+            auto&       layer_profile = m_LastLayerProfiles.emplace_back();
 
-            for (auto* pass_node : layer_pass_nodes) {
-                pass_node->PrepareResourceBarriers();
+            std::pmr::vector<PassNode*> layer_pass_nodes;
+            for (const auto& pass_nodes : execute_layer) {
+                layer_pass_nodes.insert(layer_pass_nodes.end(), pass_nodes.begin(), pass_nodes.end());
             }
 
-            for (auto* pass_node : layer_pass_nodes) {
-                pass_node->Execute();
-            }
-        }
-        layer_profile.record_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - record_start).count();
+            const auto record_start = std::chrono::steady_clock::now();
+            if (!layer_pass_nodes.empty()) {
+                ZoneScopedN("RenderGraph Record Layer");
+                const auto layer_name = std::format("Layer {}", layer_index);
+                ZoneText(layer_name.data(), layer_name.size());
 
-        const auto submit_start = std::chrono::steady_clock::now();
-        {
-            ZoneScopedN("RenderGraph Submit Layer");
-            const auto layer_name = std::format("Layer {}", layer_index);
-            ZoneText(layer_name.data(), layer_name.size());
-
-            // Improve more fine-grained fence
-            magic_enum::enum_for_each<gfx::CommandType>([&](gfx::CommandType type) {
-                const auto& pass_nodes = execute_layer[type];
-
-                if (pass_nodes.empty()) return;
-
-                auto commands = pass_nodes  //
-                                | std::ranges::views::transform([&](const auto& pass_node) {
-                                      return std::cref(*pass_node->m_CommandContext);
-                                  })  //
-                                | std::ranges::to<std::pmr::vector<std::reference_wrapper<const gfx::CommandContext>>>();
-
-                std::pmr::vector<gfx::FenceWaitInfo> wait_fences;
-                magic_enum::enum_for_each<gfx::CommandType>([&](gfx::CommandType wait_type) {
-                    if (wait_type == type) return;
-                    const auto& fence_value = m_Fences[wait_type];
-                    if (fence_value.last_value == 0) return;
-                    wait_fences.emplace_back(*fence_value.fence, fence_value.last_value);
-                });
-
-                m_Queues.Get(type).Submit(
-                    commands,
-                    wait_fences,
-                    {{gfx::FenceSignalInfo{
-                        .fence = *m_Fences[type].fence,
-                        .value = ++m_Fences[type].last_value,
-                    }}});
-
-                // retire resource
-                for (auto pass_node : pass_nodes) {
-                    RetireNodesFromPassNode(pass_node, m_Fences[type]);
+                for (auto* pass_node : layer_pass_nodes) {
+                    pass_node->PrepareResourceBarriers();
                 }
-            });
-        }
-        layer_profile.submit_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - submit_start).count();
-    }
 
-    {
-        ZoneScopedN("RenderGraph GPU Wait");
-        magic_enum::enum_for_each<gfx::CommandType>([&](gfx::CommandType type) {
-            const auto& fence_value = m_Fences[type];
-            if (fence_value.last_value != 0) {
-                fence_value.fence->Wait(fence_value.last_value);
+                for (auto* pass_node : layer_pass_nodes) {
+                    pass_node->Execute();
+                }
             }
-        });
+            layer_profile.record_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - record_start).count();
+
+            const auto submit_start = std::chrono::steady_clock::now();
+            {
+                ZoneScopedN("RenderGraph Submit Layer");
+                const auto layer_name = std::format("Layer {}", layer_index);
+                ZoneText(layer_name.data(), layer_name.size());
+
+                // Improve more fine-grained fence
+                magic_enum::enum_for_each<gfx::CommandType>([&](gfx::CommandType type) {
+                    const auto& pass_nodes = execute_layer[type];
+
+                    if (pass_nodes.empty()) return;
+
+                    auto commands = pass_nodes  //
+                                    | std::ranges::views::transform([&](const auto& pass_node) {
+                                          return std::cref(*pass_node->m_CommandContext);
+                                      })  //
+                                    | std::ranges::to<std::pmr::vector<std::reference_wrapper<const gfx::CommandContext>>>();
+
+                    std::pmr::vector<gfx::FenceWaitInfo> wait_fences;
+                    magic_enum::enum_for_each<gfx::CommandType>([&](gfx::CommandType wait_type) {
+                        if (wait_type == type) return;
+                        const auto& fence_value = m_Fences[wait_type];
+                        if (fence_value.last_value == 0) return;
+                        wait_fences.emplace_back(*fence_value.fence, fence_value.last_value);
+                    });
+
+                    m_Queues.Get(type).Submit(
+                        commands,
+                        wait_fences,
+                        {{gfx::FenceSignalInfo{
+                            .fence = *m_Fences[type].fence,
+                            .value = m_Fences[type].last_value + 1,
+                        }}});
+                    ++m_Fences[type].last_value;
+                    frame.fences[type] = m_Fences[type];
+                });
+            }
+            layer_profile.submit_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - submit_start).count();
+        }
+
+    } catch (...) {
+        // A later recorder or submission can fail after earlier layers were
+        // submitted. Drain queues before releasing any of this frame's owners.
+        m_Queues.WaitIdle();
+        Reset();
+        // Unsubmitted barriers have already changed CPU resource tracking.
+        // Discard this frame instead of pooling resources with uncertain state.
+        m_SubmittedFrames.pop_back();
+        ReclaimCompleted();
+        throw;
     }
 
-    RetireNodes();
     Profile();
     Reset();
     return m_FrameIndex++;
@@ -1365,47 +1380,43 @@ void RenderGraph::RebuildBlackBoard() noexcept {
     }
 }
 
-void RenderGraph::RetireNodesFromPassNode(PassNode* pass_node, const FenceValue& fence_value) noexcept {
-    for (auto input_node : pass_node->m_InputNodes) {
-        m_RetiredNodes.emplace_back(RetiredNode{
-            .node             = m_Nodes[input_node->m_Handle],
-            .last_fence_value = fence_value,
-        });
+void RenderGraph::ReclaimCompleted() {
+    ZoneScopedN("RenderGraph Reclaim Frames");
+    while (!m_SubmittedFrames.empty()) {
+        const auto& frame = m_SubmittedFrames.front();
+        if (!std::ranges::all_of(frame.fences, [](const FenceValue& value) {
+                return value.last_value == 0 || value.fence->GetCurrentValue() >= value.last_value;
+            })) break;
+        for (const auto& node : frame.nodes) {
+            if (node) RecycleTransientResource(node.get());
+        }
+        m_SubmittedFrames.pop_front();
     }
-    for (auto output_node : pass_node->m_OutputNodes) {
-        m_RetiredNodes.emplace_back(RetiredNode{
-            .node             = m_Nodes[output_node->m_Handle],
-            .last_fence_value = fence_value,
-        });
-    }
-
-    m_RetiredNodes.emplace_back(RetiredNode{
-        .node             = m_Nodes[pass_node->m_Handle],
-        .last_fence_value = fence_value,
-    });
+    EvictStalePoolEntries();
 }
 
-void RenderGraph::RetireNodes() noexcept {
-    ZoneScopedN("RenderGraph Retire Nodes");
-    const auto latest_fence_values =
-        m_Fences  //
-        | std::ranges::views::transform([](const auto& fence_value) {
-              return std::make_pair(fence_value.fence, fence_value.fence->GetCurrentValue());
-          })  //
-        | std::ranges::to<std::pmr::unordered_map<std::shared_ptr<gfx::Fence>, std::uint64_t>>();
+void RenderGraph::AcquireFrameSlot() {
+    ReclaimCompleted();
+    if (m_SubmittedFrames.size() < m_MaxFramesInFlight) return;
+    // Wait only for the oldest outstanding frame, never the newest submission.
+    for (const auto& value : m_SubmittedFrames.front().fences) {
+        if (value.last_value != 0 && !value.fence->Wait(value.last_value))
+            throw std::runtime_error("RenderGraph frame fence wait failed");
+    }
+    ReclaimCompleted();
+    if (m_SubmittedFrames.size() >= m_MaxFramesInFlight)
+        throw std::runtime_error("RenderGraph frame fence did not complete");
+}
 
-    while (!m_RetiredNodes.empty()) {
-        const auto& retired_resource    = m_RetiredNodes.front();
-        const auto& [fence, last_value] = retired_resource.last_fence_value;
-        if (latest_fence_values.at(fence) >= last_value) {
-            RecycleTransientResource(retired_resource.node.get());
-            m_RetiredNodes.pop_front();
-        } else {
-            break;
+void RenderGraph::WaitIdle() {
+    ZoneScopedN("RenderGraph GPU Wait");
+    for (const auto& frame : m_SubmittedFrames) {
+        for (const auto& value : frame.fences) {
+            if (value.last_value != 0 && !value.fence->Wait(value.last_value))
+                throw std::runtime_error("RenderGraph frame fence wait failed");
         }
     }
-
-    EvictStalePoolEntries();
+    ReclaimCompleted();
 }
 
 static auto buffer_pool_key(const gfx::GPUBufferDesc& desc) -> std::size_t {
@@ -1625,7 +1636,7 @@ void RenderGraph::Profile() const noexcept {
     ZoneScopedNS("RG.ProfileStats", 0);
     static bool configured = false;
     if (!configured) {
-        TracyPlotConfig("Retired Resource Counts", tracy::PlotFormatType::Number, true, true, 0);
+        TracyPlotConfig("RenderGraph In Flight Frames", tracy::PlotFormatType::Number, true, true, 0);
         TracyPlotConfig("Transient Buffer Count", tracy::PlotFormatType::Number, true, true, 0);
         TracyPlotConfig("Transient Texture Count", tracy::PlotFormatType::Number, true, true, 0);
         TracyPlotConfig("RenderGraph Execute Layers", tracy::PlotFormatType::Number, true, true, 0);
@@ -1646,7 +1657,7 @@ void RenderGraph::Profile() const noexcept {
         max_submit_ms = std::max(max_submit_ms, profile.submit_ms);
     }
 
-    TracyPlot("Retired Resource Counts", static_cast<std::int64_t>(m_RetiredNodes.size()));
+    TracyPlot("RenderGraph In Flight Frames", static_cast<std::int64_t>(m_SubmittedFrames.size()));
     TracyPlot("Transient Buffer Count", static_cast<std::int64_t>(m_TransientPool.buffers.size()));
     TracyPlot("Transient Texture Count", static_cast<std::int64_t>(m_TransientPool.textures.size()));
     TracyPlot("RenderGraph Execute Layers", static_cast<std::int64_t>(m_ExecuteLayers.size()));

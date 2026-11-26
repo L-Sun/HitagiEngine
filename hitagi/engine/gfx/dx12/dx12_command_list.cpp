@@ -72,7 +72,8 @@ public:
         std::span<const GPUBufferBarrier> buffer_barriers  = {},
         std::span<const TextureBarrier>   texture_barriers = {}) final;
 
-    void BeginRendering(TextureView&                     render_target,
+    using GraphicsCommandContext::BeginRendering;
+    void BeginRendering(utils::optional_ref<TextureView> render_target,
                         utils::optional_ref<TextureView> depth_stencil       = {},
                         bool                             clear_render_target = false,
                         bool                             clear_depth_stencil = false) final;
@@ -441,25 +442,31 @@ void DX12GraphicsCommandList::ResourceBarrier(std::span<const GlobalBarrier>    
     pipeline_barrier_fn(cmd_list, global_barriers, buffer_barriers, texture_barriers);
 }
 
-void DX12GraphicsCommandList::BeginRendering(TextureView& render_target, utils::optional_ref<TextureView> depth_stencil, bool clear_render_target, bool clear_depth_stencil) {
-    auto& render_target_texture = *render_target.GetDesc().texture;
-    auto& dx12_render_target    = static_cast<DX12TextureView&>(render_target);
-    auto  dx12_depth_stencil    = depth_stencil.has_value() ? &static_cast<DX12TextureView&>(depth_stencil->get()) : nullptr;
-    auto  depth_stencil_texture = depth_stencil.has_value() ? depth_stencil->get().GetDesc().texture.get() : nullptr;
+void DX12GraphicsCommandList::BeginRendering(utils::optional_ref<TextureView> render_target, utils::optional_ref<TextureView> depth_stencil, bool clear_render_target, bool clear_depth_stencil) {
+    if (!render_target.has_value() && !depth_stencil.has_value()) {
+        throw std::invalid_argument("BeginRendering requires at least a render target or depth-stencil view");
+    }
+    auto* dx12_render_target    = render_target.has_value() ? &static_cast<DX12TextureView&>(render_target->get()) : nullptr;
+    auto* render_target_texture = render_target.has_value() ? render_target->get().GetDesc().texture.get() : nullptr;
+    auto* dx12_depth_stencil    = depth_stencil.has_value() ? &static_cast<DX12TextureView&>(depth_stencil->get()) : nullptr;
+    auto* depth_stencil_texture = depth_stencil.has_value() ? depth_stencil->get().GetDesc().texture.get() : nullptr;
 
+    const auto rtv_handle = dx12_render_target ? dx12_render_target->rtv.GetCPUHandle() : D3D12_CPU_DESCRIPTOR_HANDLE{};
     storage_entry->list->OMSetRenderTargets(
-        1, &dx12_render_target.rtv.GetCPUHandle(), false,
+        dx12_render_target ? 1 : 0,
+        dx12_render_target ? &rtv_handle : nullptr,
+        false,
         (dx12_depth_stencil && dx12_depth_stencil->dsv) ? &dx12_depth_stencil->dsv.GetCPUHandle() : nullptr);
 
-    if (clear_render_target) {
-        if (!render_target_texture.GetDesc().clear_value.has_value()) {
+    if (clear_render_target && dx12_render_target) {
+        if (!render_target_texture->GetDesc().clear_value.has_value()) {
             m_Logger->warn(fmt::format(
                 "render target({}) has no clear value but clear render target is requested",
-                fmt::styled(render_target_texture.GetName(), fmt::fg(fmt::color::orange))));
+                fmt::styled(render_target_texture->GetName(), fmt::fg(fmt::color::orange))));
 
         } else {
-            const auto clear_color = std::get<ClearColor>(render_target_texture.GetDesc().clear_value.value());
-            storage_entry->list->ClearRenderTargetView(dx12_render_target.rtv.GetCPUHandle(), clear_color, 0, nullptr);
+            const auto clear_color = std::get<ClearColor>(render_target_texture->GetDesc().clear_value.value());
+            storage_entry->list->ClearRenderTargetView(rtv_handle, clear_color, 0, nullptr);
         }
     }
 

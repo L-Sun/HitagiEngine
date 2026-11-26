@@ -172,7 +172,8 @@ struct MockGraphicsCommandContext : public GraphicsCommandContext {
         std::span<const GPUBufferBarrier> buffer_barriers  = {},
         std::span<const TextureBarrier>   texture_barriers = {}) final {}
 
-    void BeginRendering(TextureView&                     render_target,
+    using GraphicsCommandContext::BeginRendering;
+    void BeginRendering(utils::optional_ref<TextureView> render_target,
                         utils::optional_ref<TextureView> depth_stencil,
                         bool                             clear_render_target = false,
                         bool                             clear_depth_stencil = false) final {}

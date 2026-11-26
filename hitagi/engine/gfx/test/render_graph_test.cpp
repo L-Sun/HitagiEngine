@@ -568,6 +568,7 @@ TEST_F(RenderGraphCullingTest, MovedImportsExpireAndCanBeMovedAgainNextFrame) {
     }
 
     rg.ClearImportedResources();
+    rg.WaitIdle();
     EXPECT_TRUE(retained_buffer.expired());
     EXPECT_TRUE(retained_texture.expired());
 }
@@ -932,6 +933,7 @@ TEST(RenderGraphAccessTest, ExternalViewsImportAndRetainViewAndTexture) {
     EXPECT_FALSE(retained_view.expired());
     ASSERT_TRUE(graph.Compile());
     graph.Execute();
+    graph.WaitIdle();
     EXPECT_TRUE(retained_view.expired());
     EXPECT_FALSE(retained.expired());
     graph.ClearImportedResources();
@@ -1007,6 +1009,7 @@ protected:
 
         EXPECT_TRUE(rg.Compile());
         rg.Execute();
+        rg.WaitIdle();
         return result;
     }
 

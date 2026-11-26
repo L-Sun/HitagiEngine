@@ -15,6 +15,24 @@ struct ShaderField {
     std::size_t      size;
 };
 
+// Owned reflection values remain valid after the Slang program is destroyed.
+struct ShaderFieldLayout {
+    std::pmr::string name;
+    std::size_t      offset;
+    std::size_t      size;
+};
+
+struct ShaderStructLayout {
+    std::pmr::string                    name;
+    std::size_t                         size;
+    std::size_t                         stride;
+    std::pmr::vector<ShaderFieldLayout> fields;
+
+    // Exact field coverage, with CPU sizeof as both record size and array stride.
+    // ShaderField::slang_type is for generation only; validation checks bytes.
+    void Validate(std::span<const ShaderField> expected, std::size_t cpu_size) const;
+};
+
 template <typename T>
 constexpr auto ShaderFieldType() -> std::string_view {
     if constexpr (std::is_same_v<T, float>)
@@ -90,4 +108,26 @@ inline auto GenerateShaderStruct(std::string_view name, std::span<const ShaderFi
     return source;
 }
 
+}  // namespace hitagi::gfx
+
+namespace hitagi::gfx {
+void ShaderStructLayout::Validate(std::span<const ShaderField> expected, std::size_t cpu_size) const {
+    std::pmr::unordered_set<std::string_view> names;
+    for (const auto& field : expected) {
+        if (!names.insert(field.name).second)
+            throw std::invalid_argument(std::format("Shader struct {}: duplicate CPU field {}", name, field.name));
+        const auto actual = std::ranges::find(fields, field.name, &ShaderFieldLayout::name);
+        if (actual == fields.end())
+            throw std::invalid_argument(std::format("Shader struct {}: field {} not found", name, field.name));
+        if (field.offset != actual->offset || field.size != actual->size)
+            throw std::invalid_argument(std::format("Shader struct {} field {}: expected offset {} size {}, actual offset {} size {}",
+                                                    name, field.name, field.offset, field.size, actual->offset, actual->size));
+    }
+    for (const auto& field : fields) {
+        if (!names.contains(field.name))
+            throw std::invalid_argument(std::format("Shader struct {}: CPU description missing field {}", name, field.name));
+    }
+    if (cpu_size != size || cpu_size != stride)
+        throw std::invalid_argument(std::format("Shader struct {}: expected size/stride {}, actual size {} stride {}", name, cpu_size, size, stride));
+}
 }  // namespace hitagi::gfx

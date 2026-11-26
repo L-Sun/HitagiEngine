@@ -287,23 +287,28 @@ MetalRenderPipeline::MetalRenderPipeline(const ns::SharedPtr<mtl::Device>& devic
         buffer_layout->setStepRate(1);
     }
     pipeline_desc->setVertexDescriptor(vertex_desc.get());
-    auto* color = pipeline_desc->colorAttachments()->object(0);
-    color->setPixelFormat(to_metal_pixel_format(m_Desc.render_format));
-    const auto& blend_state = m_Desc.blend_state;
-    if (blend_state.logic_operation_enable) throw std::invalid_argument("Metal does not support logic operations");
-    color->setBlendingState(blend_state.blend_enable ? mtl4::BlendStateEnabled : mtl4::BlendStateDisabled);
-    color->setSourceRGBBlendFactor(to_metal_blend_factor(blend_state.src_color_blend_factor));
-    color->setDestinationRGBBlendFactor(to_metal_blend_factor(blend_state.dst_color_blend_factor));
-    color->setSourceAlphaBlendFactor(to_metal_blend_factor(blend_state.src_alpha_blend_factor));
-    color->setDestinationAlphaBlendFactor(to_metal_blend_factor(blend_state.dst_alpha_blend_factor));
-    color->setRgbBlendOperation(to_metal_blend_operation(blend_state.color_blend_op));
-    color->setAlphaBlendOperation(to_metal_blend_operation(blend_state.alpha_blend_op));
-    mtl::ColorWriteMask mask = mtl::ColorWriteMaskNone;
-    if ((std::to_underlying(blend_state.color_write_mask) & std::to_underlying(ColorMask::R)) != 0) mask |= mtl::ColorWriteMaskRed;
-    if ((std::to_underlying(blend_state.color_write_mask) & std::to_underlying(ColorMask::G)) != 0) mask |= mtl::ColorWriteMaskGreen;
-    if ((std::to_underlying(blend_state.color_write_mask) & std::to_underlying(ColorMask::B)) != 0) mask |= mtl::ColorWriteMaskBlue;
-    if ((std::to_underlying(blend_state.color_write_mask) & std::to_underlying(ColorMask::A)) != 0) mask |= mtl::ColorWriteMaskAlpha;
-    color->setWriteMask(mask);
+    const bool has_color = m_Desc.render_format != Format::UNKNOWN;
+    const bool has_depth = m_Desc.depth_stencil_format != Format::UNKNOWN;
+    if (!has_color && !has_depth) throw std::invalid_argument("Metal render pipeline requires at least a color or depth-stencil format");
+    if (has_color) {
+        auto* color = pipeline_desc->colorAttachments()->object(0);
+        color->setPixelFormat(to_metal_pixel_format(m_Desc.render_format));
+        const auto& blend_state = m_Desc.blend_state;
+        if (blend_state.logic_operation_enable) throw std::invalid_argument("Metal does not support logic operations");
+        color->setBlendingState(blend_state.blend_enable ? mtl4::BlendStateEnabled : mtl4::BlendStateDisabled);
+        color->setSourceRGBBlendFactor(to_metal_blend_factor(blend_state.src_color_blend_factor));
+        color->setDestinationRGBBlendFactor(to_metal_blend_factor(blend_state.dst_color_blend_factor));
+        color->setSourceAlphaBlendFactor(to_metal_blend_factor(blend_state.src_alpha_blend_factor));
+        color->setDestinationAlphaBlendFactor(to_metal_blend_factor(blend_state.dst_alpha_blend_factor));
+        color->setRgbBlendOperation(to_metal_blend_operation(blend_state.color_blend_op));
+        color->setAlphaBlendOperation(to_metal_blend_operation(blend_state.alpha_blend_op));
+        mtl::ColorWriteMask mask = mtl::ColorWriteMaskNone;
+        if ((std::to_underlying(blend_state.color_write_mask) & std::to_underlying(ColorMask::R)) != 0) mask |= mtl::ColorWriteMaskRed;
+        if ((std::to_underlying(blend_state.color_write_mask) & std::to_underlying(ColorMask::G)) != 0) mask |= mtl::ColorWriteMaskGreen;
+        if ((std::to_underlying(blend_state.color_write_mask) & std::to_underlying(ColorMask::B)) != 0) mask |= mtl::ColorWriteMaskBlue;
+        if ((std::to_underlying(blend_state.color_write_mask) & std::to_underlying(ColorMask::A)) != 0) mask |= mtl::ColorWriteMaskAlpha;
+        color->setWriteMask(mask);
+    }
     // Metal 4 derives depth attachment format from the render pass.
     ns::Error* error = nullptr;
     native           = ns::TransferPtr(compiler.newRenderPipelineState(pipeline_desc.get(), nullptr, &error));

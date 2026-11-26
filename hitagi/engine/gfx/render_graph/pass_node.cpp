@@ -197,9 +197,8 @@ void RenderPassNode::Execute() {
     cmd.Begin();
     ResourceBarrier();
 
-    auto& render_target_view = Resolve(m_RenderTarget);
     cmd.BeginRendering(
-        render_target_view,
+        m_RenderTarget ? utils::make_optional_ref(Resolve(m_RenderTarget)) : std::nullopt,
         m_DepthStencil ? utils::make_optional_ref(Resolve(m_DepthStencil)) : std::nullopt,
         m_ClearRenderTarget,
         m_ClearDepthStencil);

@@ -624,10 +624,22 @@ auto VulkanSwapChain::AcquireTextureForRendering() -> utils::optional_ref<Textur
     if (m_RetirementImage != -1) {
         retirement_fence.emplace(m_Device, vk::FenceCreateInfo{}, m_Callbacks);
     }
-    auto [result, index] = m_SwapChain->acquireNextImage(
-        std::numeric_limits<std::uint64_t>::max(),
-        **acquire_semaphores.image_available,
-        retirement_fence ? **retirement_fence : vk::Fence{});
+    vk::Result    result = vk::Result::eErrorOutOfDateKHR;
+    std::uint32_t index  = 0;
+    try {
+        std::tie(result, index) = m_SwapChain->acquireNextImage(
+            std::numeric_limits<std::uint64_t>::max(),
+            **acquire_semaphores.image_available,
+            retirement_fence ? **retirement_fence : vk::Fence{});
+    } catch (const vk::OutOfDateKHRError&) {
+        result = vk::Result::eErrorOutOfDateKHR;
+    }
+    if (result == vk::Result::eErrorOutOfDateKHR) {
+        // The surface can change after the platform's size check. No image
+        // was acquired: recreate and let this frame omit its present copy.
+        Resize();
+        return {};
+    }
 
     if (result != vk::Result::eSuccess && result != vk::Result::eSuboptimalKHR) {
         throw std::runtime_error("failed to acquire next image");
@@ -660,14 +672,25 @@ void VulkanSwapChain::Present() {
     m_CurrentIndex             = -1;
     m_CurrentSemaphores        = {};
 
-    std::scoped_lock lock{queue->mutex};
-    auto             result = queue->queue.presentKHR(vk::PresentInfoKHR{
-        .waitSemaphoreCount = 1,
-        .pWaitSemaphores    = &(**presentable_semaphore),
-        .swapchainCount     = 1,
-        .pSwapchains        = &(**m_SwapChain),
-        .pImageIndices      = &index,
-    });
+    vk::Result result;
+    try {
+        std::scoped_lock lock{queue->mutex};
+        result = queue->queue.presentKHR(vk::PresentInfoKHR{
+            .waitSemaphoreCount = 1,
+            .pWaitSemaphores    = &(**presentable_semaphore),
+            .swapchainCount     = 1,
+            .pSwapchains        = &(**m_SwapChain),
+            .pImageIndices      = &index,
+        });
+    } catch (const vk::OutOfDateKHRError&) {
+        result = vk::Result::eErrorOutOfDateKHR;
+    }
+    // Resize waits on native queues, so it must run after releasing their
+    // mutex. Existing retirement keeps old presentation semaphores alive.
+    if (result == vk::Result::eErrorOutOfDateKHR) {
+        Resize();
+        return;
+    }
 
     if (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR) {
         if (!m_RetiredSwapChains.empty() && m_RetirementImage == -1) {
@@ -834,6 +857,13 @@ VulkanRenderPipeline::VulkanRenderPipeline(const vk::raii::Device& device, const
         }
     }
 
+    const bool has_color = desc.render_format != Format::UNKNOWN;
+    const bool has_depth = desc.depth_stencil_format != Format::UNKNOWN;
+    if (!has_color && !has_depth) {
+        throw std::invalid_argument(fmt::format(
+            "Pipeline({}) requires at least a color or depth-stencil format",
+            fmt::styled(GetName(), fmt::fg(fmt::color::red))));
+    }
     if (!has_vertex_shader) {
         const auto error_message = fmt::format(
             "Vertex shader is not specified for pipeline({})",
@@ -841,7 +871,7 @@ VulkanRenderPipeline::VulkanRenderPipeline(const vk::raii::Device& device, const
         logger->error(error_message);
         throw std::invalid_argument(error_message);
     }
-    if (!has_fragment_shader) {
+    if (has_color && !has_fragment_shader) {
         const auto error_message = fmt::format(
             "Fragment shader is not specified for pipeline({})",
             fmt::styled(GetName(), fmt::fg(fmt::color::red)));
@@ -950,8 +980,8 @@ VulkanRenderPipeline::VulkanRenderPipeline(const vk::raii::Device& device, const
     const vk::PipelineColorBlendStateCreateInfo blend_state{
         .logicOpEnable   = m_Desc.blend_state.logic_operation_enable,
         .logicOp         = to_vk_logic_op(m_Desc.blend_state.logic_op),
-        .attachmentCount = 1,
-        .pAttachments    = &attachment_state,
+        .attachmentCount = has_color ? 1u : 0u,
+        .pAttachments    = has_color ? &attachment_state : nullptr,
         .blendConstants  = m_Desc.blend_state.blend_constants.data,
     };
 
@@ -989,8 +1019,8 @@ VulkanRenderPipeline::VulkanRenderPipeline(const vk::raii::Device& device, const
                 .renderPass          = nullptr,
             },
             vk::PipelineRenderingCreateInfo{
-                .colorAttachmentCount    = 1,
-                .pColorAttachmentFormats = &render_format,
+                .colorAttachmentCount    = has_color ? 1u : 0u,
+                .pColorAttachmentFormats = has_color ? &render_format : nullptr,
                 .depthAttachmentFormat   = depth_format,
                 .stencilAttachmentFormat = stencil_format,
             },
