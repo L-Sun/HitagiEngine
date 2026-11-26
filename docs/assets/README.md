@@ -9,6 +9,9 @@ What it does **not** do matters just as much: it does not parse USD, compile mat
 | Document | Contents |
 | --- | --- |
 | [animation.md](animation.md) | Joint entities, shared clips/skins, playback and GPU skinning, render snapshots and current limits |
+| [scene_instances.md](scene_instances.md) | Scene instantiation, shared resources, entity remapping and failure semantics |
+| [motion.md](motion.md) | `MotionDefinition`, `MotionPlayer`, clip slicing, timed events, HTGC v9 Motion cooking |
+| [rig.md](rig.md) | `RigDefinition`, `RigInstance`, `RigPlugin`, explicit rig scheduling, two-bone IK and aim constraints |
 | [resource_lifecycle.md](resource_lifecycle.md) | The `Resource` base class, the `ResourceLoadState` state machine, Load/Unload behavior per resource, asynchronous texture decode, and the `AssetService` registry and unload policy |
 | [material.md](material.md) | The `Material` / `MaterialPass` boundary, the parameter-value model, GPU ABI packing rules for `material_data`, and the placeholder-texture mechanism |
 | [cooked_binary_format.md](cooked_binary_format.md) | The HTGC binary container specification, and the full contract between the writer (editor cook) and the reader (runtime parser) |
@@ -31,6 +34,7 @@ asset.cppm
   :animation       AnimationClip / AnimationPlayer / AnimationTarget / AnimationSystem
   :skin            Skin / SkinnedMesh / SkinningSystem
   :scene           Scene (owns an ecs::World)
+  :instantiate     InstantiateScene / SceneInstance
   :shader          Shader
   :pipeline        RenderPipeline / ComputePipeline
   :service         AssetService
@@ -118,7 +122,7 @@ subtree; applications that need subtree deletion must explicitly select and
 destroy those entities.
 
 The USD Viewer indexes every top-level entity and combines their bounds. It owns
-its viewing camera independently. HTGC v8 supports empty scenes and forests of
+its viewing camera independently. HTGC v9 supports empty scenes and forests of
 nodes, with no designated root or current camera. Re-cook older HTGC files.
 
 ## Definitions and runtime state
@@ -156,3 +160,6 @@ for the shared animation foundation.
 
 See [Animation Rig](rig.md) for ordered Aim/TwoBoneIK pose constraints, controls,
 instance ownership and host scheduling.
+
+See [Motion playback](motion.md) for host-clocked action states, blending, events,
+root movement and standalone cooked motion resources.

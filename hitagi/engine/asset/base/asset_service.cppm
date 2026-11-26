@@ -12,6 +12,7 @@ import :mesh;
 import :camera;
 import :light;
 import :scene;
+import :motion;
 
 export namespace hitagi::asset {
 
@@ -44,6 +45,7 @@ public:
     auto LoadCookedMaterial(const core::Buffer& data, const std::filesystem::path& asset_root_path = {}) -> std::shared_ptr<Material>;
     auto LoadCookedScene(std::span<const std::byte> data, const std::filesystem::path& asset_root_path = {}) -> std::shared_ptr<Scene>;
     auto LoadCookedScene(const core::Buffer& data, const std::filesystem::path& asset_root_path = {}) -> std::shared_ptr<Scene>;
+    auto LoadCookedMotion(std::span<const std::byte> data) -> std::shared_ptr<MotionDefinition>;
 
     class AssetLoadToken {
     public:

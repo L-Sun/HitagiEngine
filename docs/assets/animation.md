@@ -152,14 +152,15 @@ fallback for a degenerate LBS pose, not a solution to LBS collapse artifacts.
 ## Current limits
 
 - USD/UsdSkel import is available through the editor importer and USD Viewer;
-  see the import contract below. HTGC v8 preserves node hierarchy, shared clips
+  see the import contract below. HTGC v9 preserves node hierarchy, shared clips
   and skins, independent players and both target/palette mappings. See the
   [cooked animation encoding](cooked_binary_format.md#animation-and-skin-encoding).
-  Independent external clip packages and cross-file rig/clip resolution are not
-  implemented.
+  Named motion packages use explicit matching logical target IDs; automatic
+  cross-rig resolution remains unsupported. See [motion playback](motion.md).
 - Each legacy player samples one clip. Base provides root-motion extraction;
-  the optional Rig plugin provides pose constraints and IK. Animation graphs,
-  retargeting, events and additive layers remain unsupported.
+  the optional Rig plugin provides pose constraints and IK. MotionPlayer provides
+  named-state crossfades, root deltas and timed events. General animation graphs,
+  retargeting and additive layers remain unsupported.
 - Runtime skin updates validate immutable weights/indices once per source and
   palette size, then update matrices and conservative bounds in O(joints).
   `SkinnedMesh::cpu_deformation` is an explicit offline/test reference option,
@@ -190,9 +191,35 @@ and ECS components before returning; no live USD stage is retained by Scene.
   playback clocks and deformed buffers remain per instance. Players referencing
   the same animation source share its Clip. Multiple meshes can bind one joint
   hierarchy, as in body and clothing.
-- USD row-vector matrices are transposed for Hitagi. Each inverse bind matrix is
-  `inverse(skeletonBind[i]) * geomBindTransform`. The final world position follows
-  the Skeleton transform, including when the mesh has its own transform.
+- USD row-vector matrices are transposed for Hitagi, then normalized to Y-up
+  meters at import. Define `R(x,y,z) = (x,z,-y)` for Z-up (`R = I` for Y-up),
+  `s = metersPerUnit`, and the affine change of coordinates `C = diag(s R, 1)`.
+  Points become `s R p`, directions/normals become `R n`, and every local
+  transform becomes `C M C^-1`. Rotation has determinant +1, so this conversion
+  preserves winding and handedness. Authored tangents/bitangents are currently
+  not imported or generated; no tangent channel is silently left in USD space.
+- Joint rest/local transforms follow the same rule. Animation translations
+  become `s R t`, quaternion imaginary parts become `R q.xyz` (real part unchanged),
+  and Z-up scale axes become `(sx,sz,sy)`. These changes commute with the existing
+  linear/step interpolation and quaternion slerp. A `JointLayout` built from
+  imported rest transforms therefore uses meters, as do `ExtractRootMotion`
+  and `MotionPlayer`; no caller basis matrix is required. The importer still
+  exposes joint entities rather than a separate authored `JointLayout` resource.
+- Each inverse bind matrix is
+  `C * inverse(skeletonBind[i]) * geomBindTransform * C^-1`. Thus normalized
+  joint/skin transforms applied to normalized points yield `C` times the
+  original USD world result, including nonidentity geomBind and mesh placement.
+  The final world position follows the Skeleton transform.
+- Camera and light schema-local axes stay -Z forward / +Y up, independent of
+  stage upAxis. Their world transform is `C M C^-1 R`, with the optical basis
+  canceled for child nodes. Camera clipping distances are scaled by `s`;
+  field of view and aspect are unchanged.
+- Missing metadata uses USD defaults: Y-up and `metersPerUnit = 0.01` (centimeters).
+  Assets authored in meters must explicitly declare `metersPerUnit = 1`.
+  Unsupported up axes and nonfinite/nonpositive or unrepresentable units fail
+  import. Existing custom `hitagi:rig:*` physics metadata requires a Y-up meter
+  stage; other stage coordinates fail explicitly until shape axes and constraint
+  limits have their own conversion contract.
 - Clip seconds are `(timeCode - startTimeCode) / timeCodesPerSecond`; display FPS
   does not determine playback speed. All clips use the stage's authored range,
   or the union of bound animation sample times when no range is authored.
@@ -203,7 +230,8 @@ weights, zero sums and excess influences. Unsupported blend shapes, dual
 quaternion skinning, animated bindings/mesh points/topology, and animated or
 reset-stack Skeleton ancestor transforms report errors. Ordinary unweighted
 meshes under a Skeleton binding remain static. Only the bound clip is imported;
-there is no clip library or retargeting policy.
+there is no clip library or retargeting policy. Node transform animation is not
+imported; this normalization does not broaden the supported animation features.
 
 Run the [USD Viewer](../../examples/usd-viewer/README.md) and choose **Open USD →
 Skeletal animation**. The sample contains two native instances sharing geometry

@@ -4,6 +4,14 @@ HTGC (Hitagi Cooked) is the engine's cooked-asset container. It avoids text pars
 
 Cooked data is a **build artifact, not an archive format**. On a version mismatch the loader errors and asks for a re-cook. There is no backward compatibility. In exchange, the format can evolve with the implementation.
 
+HTGC v9 scenes and motions contain runtime coordinates: Y-up, meters. USD
+upAxis/unit conversion belongs to the [editor importer](animation.md#usd-import-and-preview),
+before immutable mesh, skin and animation assets are constructed. `CookEditorScene`
+and `CookEditorMotion` preserve those values; neither Cook nor `AssetService`
+adds a basis transform or applies units again. Manually constructed runtime
+assets must already follow this contract. Re-cook assets produced by importers
+that ignored stage metadata, even though the binary version remains v9.
+
 ## Why this is not JSON
 
 Materials and scenes used to be JSON. The bottleneck was not the structural fields. It was the vertex and index arrays: JSON parses every float as text and `push_back`s every element. The same mesh in binary form collapses that work into one `memcpy`. That is the only reason the format was redone.
@@ -37,8 +45,8 @@ Endianness: **little-endian only**, locked by a `static_assert` in `cooked_forma
 ```cpp
 struct CookedFileHeader {           // 80 bytes
     std::array<char, 4> magic{};    // 'H','T','G','C'
-    std::uint32_t       version;    // kCookedVersion, currently 8
-    CookedAssetType     asset_type; // Material = 1, Scene = 2
+    std::uint32_t       version;    // kCookedVersion, currently 9
+    CookedAssetType     asset_type; // Material = 1, Scene = 2, Motion = 3
     std::uint32_t       flags;
     BufferView          meta;       // absolute file offset + length
     BufferView          strings;
@@ -48,7 +56,7 @@ struct CookedFileHeader {           // 80 bytes
 };
 ```
 
-`root_offset` points at a `MaterialRecord` (material files) or a `SceneRecord` (scene files). It is the entry point of the whole record graph.
+`root_offset` points at a `MaterialRecord` (material files) , a `SceneRecord` (scene files), or a `MotionRecord` (motion files). It is the entry point of the whole record graph.
 
 ## Reference types
 
@@ -260,3 +268,27 @@ Existing material and static-scene round trips remain part of the same suite.
 xmake build asset_pipeline_tests
 xmake r asset_pipeline_tests
 ```
+
+## Motion resources (v9)
+
+Motion files use the same curve encoding and section references as scenes.
+`MotionRecord` is the root for asset type 3. v8 artifacts must be re-cooked.
+
+| Record | Bytes | Fields |
+| --- | --- | --- |
+| MotionRecord | 64 | name, initial state, clip/state/transition arrays |
+| MotionStateRecord | 56 | name, next state, clip index, optional root target, blend seconds, looping flag, reserved zero, events |
+| MotionTransitionRecord | 24 | from/to names, blend seconds; empty from is a wildcard |
+| MotionEventRecord | 24 | name, time, duration; zero duration is a point marker |
+
+Clips are deduplicated by shared resource identity within each motion artifact.
+Root target uses `kCookedInvalidIndex` for no extraction. The reader validates
+references, booleans and reserved fields, then the runtime definition validates
+unique state/edge identities, referenced states, finite timings and marker bounds.
+Binding a player additionally validates clip target IDs against its JointLayout.
+Marker names can repeat; their sorted array indices identify distinct markers.
+
+`CookEditorMotion` and `AssetService::LoadCookedMotion` are the writer/reader APIs.
+Scene records retain their existing animation-player contract; runtime action
+players must be explicitly composed after loading, not silently serialized as a
+legacy player. See [motion playback](motion.md).

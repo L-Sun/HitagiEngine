@@ -11,9 +11,16 @@ import :mesh;
 import :camera;
 import :light;
 import :scene;
+import :motion;
 import :cooked_binary;
 
 namespace hitagi::asset {
+
+auto AssetService::LoadCookedMotion(std::span<const std::byte> data) -> std::shared_ptr<MotionDefinition> {
+    auto motion = ParseCookedMotion(data);
+    RegisterResource(motion);
+    return motion;
+}
 
 AssetService::AssetLoadToken::AssetLoadToken()
     : m_CancelRequested(std::make_shared<std::atomic_bool>(false)) {}

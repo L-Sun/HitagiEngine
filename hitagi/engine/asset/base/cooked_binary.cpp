@@ -21,6 +21,7 @@ import :light;
 import :scene;
 import :transform;
 import :animation;
+import :motion;
 import :skin;
 
 using namespace hitagi::math;
@@ -387,6 +388,26 @@ auto ClipFromRecord(const CookedReader& reader, const AnimationClipRecord& recor
     // Constructor checks duration, finite values, strictly increasing key times,
     // quaternion validity and duplicate target IDs before the scene is published.
     return std::make_shared<AnimationClip>(record.duration, std::move(tracks), reader.GetString(record.name));
+}
+
+auto ParseCookedMotion(std::span<const std::byte> data) -> std::shared_ptr<MotionDefinition> {
+    const CookedReader                                     reader(data, CookedAssetType::Motion);
+    const auto                                             root = reader.Read<MotionRecord>(reader.GetHeader().root_offset);
+    std::pmr::vector<std::shared_ptr<const AnimationClip>> clips;
+    for (const auto record : reader.ReadArray<AnimationClipRecord>(root.clips)) clips.push_back(ClipFromRecord(reader, record));
+    std::pmr::vector<MotionState> states;
+    for (const auto record : reader.ReadArray<MotionStateRecord>(root.states)) {
+        if (record.clip >= clips.size() || record.looping > 1 || record.reserved) throw std::runtime_error("Invalid cooked motion state");
+        MotionState state{.name = std::pmr::string(reader.GetString(record.name)), .clip = clips[record.clip], .looping = record.looping != 0, .next = std::pmr::string(reader.GetString(record.next)), .blend = record.blend};
+        if (record.root_target != kCookedInvalidIndex) state.root_target = record.root_target;
+        for (const auto e : reader.ReadArray<MotionEventRecord>(record.events))
+            state.events.push_back({.name = std::pmr::string(reader.GetString(e.name)), .time = e.time, .duration = e.duration});
+        states.push_back(std::move(state));
+    }
+    std::pmr::vector<MotionTransition> edges;
+    for (const auto e : reader.ReadArray<MotionTransitionRecord>(root.transitions))
+        edges.push_back({.from = std::pmr::string(reader.GetString(e.from)), .to = std::pmr::string(reader.GetString(e.to)), .blend = e.blend});
+    return std::make_shared<MotionDefinition>(std::move(states), std::move(edges), reader.GetString(root.initial), reader.GetString(root.name));
 }
 
 auto ParseCookedScene(std::span<const std::byte> data, const std::filesystem::path& asset_root_path, core::JobSystem& job_system, const CookedTextureResolver& texture_resolver) -> std::shared_ptr<Scene> {

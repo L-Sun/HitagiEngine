@@ -39,6 +39,8 @@ public:
     JointBinding(std::shared_ptr<const JointLayout> layout,
                  std::span<const ecs::Entity> entities, ecs::Entity frame = {});
     auto GetLayout() const noexcept -> const JointLayout& { return *m_Layout; }
+    auto GetLayoutPtr() const noexcept -> const std::shared_ptr<const JointLayout>& { return m_Layout; }
+    auto GetFrame() const noexcept -> ecs::Entity { return m_Frame; }
     auto GetEntities() const noexcept -> std::span<const ecs::Entity> { return m_Entities; }
     void Validate() const;
 
