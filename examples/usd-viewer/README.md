@@ -1,6 +1,6 @@
 # USD Viewer
 
-A USD scene and skeletal animation inspector using PocketJS and the built-in PBR, Toon and deferred renderers.
+A USD scene and skeletal animation inspector using native C++23 GPU GUI and the built-in PBR, Toon and deferred renderers.
 
 ## Run
 
@@ -17,7 +17,7 @@ xmake r usd-viewer examples/usd-viewer/assets/skinned.usda --renderer=toon --bac
 
 The default is the included material studio with deferred rendering. **Open USD**
 opens a path field and sample shortcuts. Type or paste a path, then press Enter to
-commit the field and choose **Open scene**. Relative paths resolve from the working
+commit the field and choose **Open**. Relative paths resolve from the working
 directory. **Reload** rereads the current file. Invalid files leave the current
 scene intact and display an error in the open panel.
 
@@ -29,13 +29,13 @@ scene intact and display an error in the open panel.
 | Search field | Type a name and press Enter; clear it to restore the hierarchy |
 | Inspector | Local position/scale, mesh triangle count, material names, frame/hide/show |
 | PBR / Toon / Deferred, or Tab | Select an installed renderer while retaining scene, camera and animation state |
-| Lit / Color / Normals / Roughness | Deferred output selection; unavailable modes are disabled |
+| Lit / Normal / Roughness | Deferred output selection; unavailable modes are disabled |
 | Left mouse drag in viewport | Orbit |
 | Middle mouse drag in viewport | Pan |
 | Wheel in viewport | Zoom; scrolling the tree does not affect the camera |
 | Frame / F | Frame the selection, or the whole scene when nothing is selected |
-| Reset | Restore the whole-scene view |
-| Front / Right / Top | Change viewing direction |
+| Home | Restore the whole-scene view |
+| Front / Right | Change viewing direction |
 | Light − / + | Adjust the inspection light |
 | Play / Pause, Restart | Control all imported skeleton players; restart preserves paused/playing state |
 | Physics: On/Off | Enable imported hair/garment bone rigs; restart clears simulation history |
@@ -55,8 +55,8 @@ native text/IME session path. Keyboard shortcuts are suppressed while editing.
 | `scene.cpp`, `scene_loader.cpp` | Viewer-owned USD material policy, passed to the editor import plugin |
 | `camera.cpp` | Orbit/pan/zoom controller using `asset::CameraComponent` projection settings |
 | `presentation.cpp` | Scene and GUI composition in RenderContext's shared graph; capture |
-| `ui_bridge.cpp` | Host state and named layout/control effects |
-| `ui/` | PocketJS layout, inspector, reusable controls and text editing |
+| `ui_bridge.cpp` | Stable JSON snapshot for inspection and replay |
+| `ui.cpp` | Native UiContext layout, inspector, controls and text editing |
 | `test/e2e.cpp` | Tick driver, interaction journey, pixel/state replay checks |
 
 USDViewerPlugin installs RenderPlugin and the PBR, Toon and deferred plugins.
@@ -110,8 +110,7 @@ xmake r usd-viewer-e2e Vulkan
 xmake r usd-viewer-e2e DX12
 ```
 
-The approach follows PocketJS's [deterministic UI runtime](https://pocketjs.dev/blog/ui-runtime-that-cant-flake/):
-explicit inputs and virtual frames replace wall-clock waiting.
+Explicit inputs and fixed simulation frames replace wall-clock waiting.
 
 Each `Step` applies one named action, advances input once, advances the viewer
 once, waits for its GPU execution/readback, and records state plus a PNG. A click
@@ -119,9 +118,8 @@ has separate press and release ticks. Text replacement is one ordered text-input
 transaction. Planned idle ticks expose the following UI snapshot; there are no
 poll-until-success loops, sleeps, or retries.
 
-`GuiAppOptions::single_step` makes each `PrepareFrame()` / `Compose()` pair advance
-exactly one PocketJS frame. Ordinary application execution retains the existing
-clock accumulator. The test owns a hidden native window, injects input through
+`UiContextOptions::single_step` uses one fixed motion step per UI frame.
+The test owns a hidden native window, injects input through
 `InputState`, and does not pump the uncontrolled OS input queue. Resize and
 Windows close messages are explicit synchronous actions. Asset loading is
 synchronous, so completion timing is not an unrecorded input.
