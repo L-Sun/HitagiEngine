@@ -64,11 +64,12 @@ struct DebugPlugin {
 };
 struct GuiPlugin {
     platform::PlatformHost& platform;
-    core::IOService&        files;
+    gui::ITextShaper*       text_shaper = nullptr;
+    gui::UiContextOptions  options{};
     void                    Build(App& app) const {
-        app.GetWorld().EmplaceResource<gui::GuiContext>(platform, files);
-        app.GetWorld().AddTask("Gui.Prepare", [](ecs::ResMut<gui::GuiContext> gui) { gui->PrepareFrame(); }, FrameStage::PreUpdate);
-        app.GetWorld().AddTask("Gui.Compose", [](ecs::ResMut<gui::GuiContext> gui) { gui->Compose(); }, FrameStage::Render);
+        app.GetWorld().EmplaceResource<gui::UiContext>(platform, text_shaper, options);
+        app.GetWorld().AddTask("Gui.Begin", [](ecs::ResMut<gui::UiContext> gui) { gui->BeginFrame(); }, FrameStage::PreUpdate);
+        app.GetWorld().AddTask("Gui.End", [](ecs::ResMut<gui::UiContext> gui) { gui->EndFrame(); }, FrameStage::Render);
     }
 };
 

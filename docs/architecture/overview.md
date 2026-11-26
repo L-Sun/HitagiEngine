@@ -96,7 +96,9 @@ not a parallel render pipeline or an automatic scene extractor. USDViewer queues
 its composition in the main World, then RenderApp builds scene and GUI passes
 into one graph and presents once. Its final publish task runs in the render
 World after rendering. The viewer and its GUI state outlive these callbacks.
-GUI remains opt-in; GuiRenderUtils contributes drawing passes to the same graph.
+GUI remains opt-in; `gui::UiRenderer` contributes native C++23/Slang drawing passes to the same graph.
+`UiContext` owns immediate controls and logical layout; `GlyphAtlasTextShaper`
+rasterizes text at display DPI. See [GUI architecture](gui.md).
 
 ## Current authoring library
 
