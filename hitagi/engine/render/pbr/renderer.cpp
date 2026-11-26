@@ -1,3 +1,5 @@
+module;
+#include <cstddef>
 export module render:pbr_renderer;
 import core;
 import asset;
@@ -112,9 +114,47 @@ struct PbrBindlessInfo {
     gfx::BindlessHandle sampler;
 };
 
+void ValidateShaderLayouts(const gfx::ShaderProgram& program);
+
 }  // namespace hitagi::render::pbr
 
 namespace hitagi::render::pbr {
+
+void ValidateShaderLayouts(const gfx::ShaderProgram& program) {
+    {
+        const std::array fields{
+            gfx::MakeShaderField<decltype(PbrFrameConstant::camera_pos)>("camera_pos", offsetof(PbrFrameConstant, camera_pos)),
+            gfx::MakeShaderField<decltype(PbrFrameConstant::view)>("view", offsetof(PbrFrameConstant, view)),
+            gfx::MakeShaderField<decltype(PbrFrameConstant::projection)>("projection", offsetof(PbrFrameConstant, projection)),
+            gfx::MakeShaderField<decltype(PbrFrameConstant::proj_view)>("proj_view", offsetof(PbrFrameConstant, proj_view)),
+            gfx::MakeShaderField<decltype(PbrFrameConstant::inv_view)>("inv_view", offsetof(PbrFrameConstant, inv_view)),
+            gfx::MakeShaderField<decltype(PbrFrameConstant::inv_projection)>("inv_projection", offsetof(PbrFrameConstant, inv_projection)),
+            gfx::MakeShaderField<decltype(PbrFrameConstant::inv_proj_view)>("inv_proj_view", offsetof(PbrFrameConstant, inv_proj_view)),
+            gfx::MakeShaderField<decltype(PbrFrameConstant::light_position)>("light_position", offsetof(PbrFrameConstant, light_position)),
+            gfx::MakeShaderField<decltype(PbrFrameConstant::light_pos_in_view)>("light_pos_in_view", offsetof(PbrFrameConstant, light_pos_in_view)),
+            gfx::MakeShaderField<decltype(PbrFrameConstant::light_color)>("light_color", offsetof(PbrFrameConstant, light_color)),
+            gfx::MakeShaderField<decltype(PbrFrameConstant::light_intensity)>("light_intensity", offsetof(PbrFrameConstant, light_intensity)),
+        };
+        program.ReflectStorageStruct("FrameConstant").Validate(fields, sizeof(PbrFrameConstant));
+    }
+    {
+        const std::array fields{
+            gfx::MakeShaderField<decltype(PbrInstanceConstant::model)>("model", offsetof(PbrInstanceConstant, model)),
+        };
+        program.ReflectStorageStruct("InstanceConstant").Validate(fields, sizeof(PbrInstanceConstant));
+    }
+    {
+        const std::array fields{
+            gfx::MakeShaderField<decltype(PbrBindlessInfo::frame_constant)>("frame_constant", offsetof(PbrBindlessInfo, frame_constant)),
+            gfx::MakeShaderField<decltype(PbrBindlessInfo::instance_constant)>("instance_constant", offsetof(PbrBindlessInfo, instance_constant)),
+            gfx::MakeShaderField<decltype(PbrBindlessInfo::instance_index)>("instance_index", offsetof(PbrBindlessInfo, instance_index)),
+            gfx::MakeShaderField<decltype(PbrBindlessInfo::instance_stride)>("instance_stride", offsetof(PbrBindlessInfo, instance_stride)),
+            gfx::MakeShaderField<decltype(PbrBindlessInfo::material_data)>("material_data", offsetof(PbrBindlessInfo, material_data)),
+            gfx::MakeShaderField<decltype(PbrBindlessInfo::sampler)>("sampler", offsetof(PbrBindlessInfo, sampler)),
+        };
+        program.ReflectStorageStruct("BindlessInfo").Validate(fields, sizeof(PbrBindlessInfo));
+    }
+}
 
 auto PbrRenderer::Capture(const RenderFrame& frame) -> FrameBuilder {
     return [this, view = frame.view, draw_items = std::pmr::vector<RenderDrawItem>(frame.draw_items.begin(), frame.draw_items.end()), lights = std::pmr::vector<RenderLight>(frame.lights.begin(), frame.lights.end())](rg::RenderGraph& graph, rg::TextureHandle target) {
@@ -133,6 +173,7 @@ struct PbrDrawRecord {
     rg::GPUBufferHandle                                            material_data_handle;
     std::shared_ptr<gfx::RenderPipeline>                           pipeline;
     std::size_t                                                    instance_index = 0;
+    std::uint32_t                                                  instance_count = 1;
 };
 
 void UploadMaterialData(
@@ -240,7 +281,11 @@ PbrRenderer::PbrRenderer(const asset::ResourceLoadContext& load_context)
                                                                                                                                                .mag_filter    = gfx::FilterMode::Linear,
                                                                                                                                                .min_filter    = gfx::FilterMode::Linear,
                                                                                                                                                .mipmap_filter = gfx::FilterMode::Linear,
-                                                                                                                                           })) {}
+                                                                                                                                           })) {
+    if (m_Device.device_type == gfx::Device::Type::Mock) return;
+    ValidateShaderLayouts(*m_LoadContext.shader_compiler.LoadProgram({.modules = {{.name = "pbr_forward"}}}, m_Device.device_type == gfx::Device::Type::DX12 ? gfx::ShaderTarget::DXIL : m_Device.device_type == gfx::Device::Type::Metal ? gfx::ShaderTarget::Metal
+                                                                                                                                                                                                                                          : gfx::ShaderTarget::SPIRV));
+}
 
 auto PbrRenderer::CountRenderableSubMeshes(const RenderRequest& request) const -> std::size_t {
     std::size_t count = 0;
@@ -301,61 +346,55 @@ auto PbrRenderer::Build(rg::RenderGraph& graph, const RenderRequest& request) ->
 
     std::pmr::vector<PbrDrawRecord> draw_records;
     draw_records.reserve(draw_count);
-    std::size_t instance_index = 0;
-    for (const auto& item : request.frame.draw_items) {
-        if (!item.mesh || item.mesh->Empty()) {
-            ++instance_index;
-            continue;
-        }
+    const auto batches = BuildRenderBatches(request.frame.draw_items, IsRenderablePbrMaterial);
+    for (const auto& batch : batches) {
+        const auto& item         = request.frame.draw_items[batch.first_instance];
+        const auto& sub_mesh     = batch.sub_mesh;
         const auto& skin_streams = m_Skinning.Build(graph, m_LoadContext, item.mesh->vertices,
-            item.deformed_vertices ? nullptr : item.skin_pose);
-        for (const auto& sub_mesh : item.SubMeshes()) {
-            if (!IsRenderablePbrMaterial(sub_mesh.material)) continue;
+                                                    item.deformed_vertices ? nullptr : item.skin_pose);
+        sub_mesh.material->Load(m_LoadContext);
+        const auto* material_pass = sub_mesh.material->FindPass(kPbrForwardContract);
+        if (!material_pass) continue;
 
-            sub_mesh.material->Load(m_LoadContext);
-            const auto* material_pass = sub_mesh.material->FindPass(kPbrForwardContract);
-            if (!material_pass) continue;
+        auto material_pipeline = CreatePbrMaterialPipeline(m_LoadContext, *material_pass);
+        if (!material_pipeline) continue;
 
-            auto material_pipeline = CreatePbrMaterialPipeline(m_LoadContext, *material_pass);
-            if (!material_pipeline) continue;
+        auto material_data = material_pass->material_data;
 
-            auto material_data = material_pass->material_data;
-
-            auto material_data_handle = graph.Create(
-                {
-                    .name   = std::pmr::string(std::format("PbrMaterialData-{}", draw_records.size())),
-                    .size   = utils::align(material_data.GetDataSize(), gfx::GPUBuffer::GetStorageViewRequirements(graph.GetDevice()).size_alignment),
-                    .usages = gfx::GPUBufferUsageFlags::StorageRead | gfx::GPUBufferUsageFlags::MapWrite,
-                });
-
-            draw_records.emplace_back(PbrDrawRecord{
-                .sub_mesh             = sub_mesh,
-                .material             = sub_mesh.material,
-                .material_data        = std::move(material_data),
-                .material_data_handle = material_data_handle,
-                .pipeline             = std::move(material_pipeline),
-                .instance_index       = instance_index,
+        auto material_data_handle = graph.Create(
+            {
+                .name   = std::pmr::string(std::format("PbrMaterialData-{}", draw_records.size())),
+                .size   = utils::align(material_data.GetDataSize(), gfx::GPUBuffer::GetStorageViewRequirements(graph.GetDevice()).size_alignment),
+                .usages = gfx::GPUBufferUsageFlags::StorageRead | gfx::GPUBufferUsageFlags::MapWrite,
             });
-            auto& record = draw_records.back();
 
-            for (const auto& vertex_attr : record.pipeline->GetDesc().vertex_input_layout) {
-                const auto mesh_attr = asset::semantic_to_vertex_attribute(vertex_attr.semantic);
-                if (graph.IsValid(skin_streams[mesh_attr])) {
-                    record.vertex_buffers.emplace_back(vertex_attr.binding, skin_streams[mesh_attr]);
-                    continue;
-                }
-                auto       attr      = item.mesh->vertices->GetAttributeData(mesh_attr);
-                if (item.deformed_vertices) {
-                    if (auto deformed = item.deformed_vertices->GetAttributeData(mesh_attr)) attr = deformed;
-                }
-                if (attr && attr->get().gpu_buffer) {
-                    record.vertex_buffers.emplace_back(vertex_attr.binding, graph.Import(attr->get().gpu_buffer));
-                }
+        draw_records.emplace_back(PbrDrawRecord{
+            .sub_mesh             = sub_mesh,
+            .material             = sub_mesh.material,
+            .material_data        = std::move(material_data),
+            .material_data_handle = material_data_handle,
+            .pipeline             = std::move(material_pipeline),
+            .instance_index       = batch.first_instance,
+            .instance_count       = batch.instance_count,
+        });
+        auto& record = draw_records.back();
+
+        for (const auto& vertex_attr : record.pipeline->GetDesc().vertex_input_layout) {
+            const auto mesh_attr = asset::semantic_to_vertex_attribute(vertex_attr.semantic);
+            if (graph.IsValid(skin_streams[mesh_attr])) {
+                record.vertex_buffers.emplace_back(vertex_attr.binding, skin_streams[mesh_attr]);
+                continue;
             }
-            record.indices      = graph.Import(item.mesh->indices->GetGPUData());
-            record.index_format = item.mesh->indices->Type() == asset::IndexType::UINT16 ? gfx::Format::R16_UINT : gfx::Format::R32_UINT;
+            auto attr = item.mesh->vertices->GetAttributeData(mesh_attr);
+            if (item.deformed_vertices) {
+                if (auto deformed = item.deformed_vertices->GetAttributeData(mesh_attr)) attr = deformed;
+            }
+            if (attr && attr->get().gpu_buffer) {
+                record.vertex_buffers.emplace_back(vertex_attr.binding, graph.Import(attr->get().gpu_buffer));
+            }
         }
-        ++instance_index;
+        record.indices      = graph.Import(item.mesh->indices->GetGPUData());
+        record.index_format = item.mesh->indices->Type() == asset::IndexType::UINT16 ? gfx::Format::R16_UINT : gfx::Format::R32_UINT;
     }
 
     auto                  sampler = graph.Import(m_Sampler);
@@ -454,7 +493,7 @@ auto PbrRenderer::Build(rg::RenderGraph& graph, const RenderRequest& request) ->
                 cmd.SetVertexBuffers(binding, {{pass.Resolve(vertex_buffer)}}, {{0}});
             }
             cmd.SetIndexBuffer(pass.Resolve(record.indices), 0, record.index_format);
-            cmd.DrawIndexed(record.sub_mesh.index_count, 1, record.sub_mesh.index_offset, record.sub_mesh.vertex_offset);
+            cmd.DrawIndexed(record.sub_mesh.index_count, record.instance_count, record.sub_mesh.index_offset, record.sub_mesh.vertex_offset);
         }
     });
     builder.Finish();

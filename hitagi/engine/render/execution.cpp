@@ -127,6 +127,8 @@ void FinishFrame(rg::RenderGraph& graph, rg::TextureHandle color, const std::sha
     }
     if (!graph.Compile()) throw std::runtime_error("Renderer graph compilation failed");
     graph.Execute();
+    // Explicit sync until renderer/GUI draw state is audited for multi-frame overlap.
+    graph.WaitIdle();
     {
         ZoneScopedNS("Render.ClearImportedResources", 0);
         graph.ClearImportedResources();

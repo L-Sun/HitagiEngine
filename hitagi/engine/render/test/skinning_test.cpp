@@ -193,6 +193,7 @@ TEST_P(SkinningRendererTest, ComputeMatchesCpuReferenceAndConservativeBounds) {
         }
         ASSERT_TRUE(graph.Compile());
         graph.Execute();
+        graph.WaitIdle();
         for (std::size_t i = 0; i < attributes.size(); ++i) {
             const auto expected = reference->GetAttributeData(attributes[i])->get().cpu_buffer.Span<const math::vec3f>();
             const auto* actual = reinterpret_cast<const math::vec3f*>(readbacks[i]->Map());

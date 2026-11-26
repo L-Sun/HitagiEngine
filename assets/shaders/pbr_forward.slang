@@ -121,10 +121,10 @@ float3 FresnelSchlick(float cos_theta, float3 f0) {
     return f0 + (1.0f - f0) * pow(saturate(1.0f - cos_theta), 5.0f);
 }
 
-PSInput VSMain<M : IMaterial>(VSInput input) {
+PSInput VSMain<M : IMaterial>(VSInput input, uint instance_id : SV_InstanceID) {
     const BindlessInfo     resource          = hitagi::load_bindless<BindlessInfo>();
     const FrameConstant    frame_constant    = resource.frame_constant.load<FrameConstant>();
-    const InstanceConstant instance_constant = resource.instance_constant.load<InstanceConstant>(resource.instance_index * resource.instance_stride);
+    const InstanceConstant instance_constant = resource.instance_constant.load<InstanceConstant>((resource.instance_index + instance_id) * resource.instance_stride);
 
     const float4 world_pos = mul(instance_constant.model, float4(input.position, 1.0f));
     PSInput      output;

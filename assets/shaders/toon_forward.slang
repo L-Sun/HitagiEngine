@@ -91,10 +91,10 @@ Surface Evaluate<M : IMaterial>(float2 uv, float3 normal, bool vertex) {
     M.evaluate(input, context, surface);
     return surface;
 }
-PSInput Vertex(VSInput input) {
+PSInput Vertex(VSInput input, uint instance_id) {
     const BindlessInfo r = hitagi::load_bindless<BindlessInfo>();
     const FrameConstant frame = r.frame_constant.load<FrameConstant>();
-    const InstanceConstant instance = r.instance_constant.load<InstanceConstant>(r.instance_index * r.instance_stride);
+    const InstanceConstant instance = r.instance_constant.load<InstanceConstant>((r.instance_index + instance_id) * r.instance_stride);
     const float4 world = mul(instance.model, float4(input.position,1));
     PSInput output;
     output.position = mul(frame.proj_view, world);
@@ -103,10 +103,10 @@ PSInput Vertex(VSInput input) {
     output.uv = input.uv;
     return output;
 }
-PSInput VSMain<M : IMaterial>(VSInput input) { return Vertex(input); }
+PSInput VSMain<M : IMaterial>(VSInput input, uint instance_id : SV_InstanceID) { return Vertex(input, instance_id); }
 
-PSInput VSOutline<M : IMaterial>(VSInput input) {
-    PSInput output = Vertex(input);
+PSInput VSOutline<M : IMaterial>(VSInput input, uint instance_id : SV_InstanceID) {
+    PSInput output = Vertex(input, instance_id);
     const BindlessInfo r = hitagi::load_bindless<BindlessInfo>();
     const FrameConstant frame = r.frame_constant.load<FrameConstant>();
     const Surface surface = Evaluate<M>(input.uv, output.normal_in_view, true);

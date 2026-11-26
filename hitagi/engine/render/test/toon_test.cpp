@@ -222,3 +222,46 @@ TEST(ToonShaderTest, OutlineAvoidsImplicitLodAndFragmentsKeepIt) {
     }
     EXPECT_EQ(checked, 3u);
 }
+
+TEST_P(ToonRendererTest, InstancedOutlinesExpandEverySilhouette) {
+    auto                             device = gfx::create_device(GetParam());
+    gfx::CommandQueues               queues(*device);
+    auto                             bindings = gfx::BindlessUtils::Create(*device);
+    gfx::ShaderCompiler              compiler("Instanced toon outlines");
+    const asset::ResourceLoadContext context{*device, queues, *bindings, compiler};
+    render::toon::ToonRenderer       renderer(context, {.supersampling = false});
+    render::RenderContext            rendering(*device, queues, *bindings);
+    auto                             output = gfx::Texture::Create(*device, queues, *bindings, {.width = 96, .height = 96, .format = gfx::Format::R8G8B8A8_UNORM, .clear_value = math::Color::White(), .usages = gfx::TextureUsageFlags::RenderTarget | gfx::TextureUsageFlags::CopySrc});
+    for (unsigned run = 0; run < 2; ++run) {
+        auto             material = render::toon::CreateToonMaterial({
+            .base_color        = math::Color::Red(),
+            .shadow_color      = math::Color::White(),
+            .outline_color     = math::Color::Black(),
+            .specular_strength = 0,
+            .rim_strength      = 0,
+            .outline_width     = run ? 3.0f : 0.0f,
+        });
+        auto             mesh     = toon_renderer_test::Sphere(material);
+        const std::array items{
+            render::RenderDrawItem{.mesh = mesh, .transform = math::translate(math::vec3f(-.5f, 0, 0)) * math::scale(.7f)},
+            render::RenderDrawItem{.mesh = mesh, .transform = math::translate(math::vec3f(.5f, 0, 0)) * math::scale(.55f)},
+        };
+        const auto batches = render::BuildRenderBatches(std::span<const render::RenderDrawItem>(items), [](const auto&) { return true; });
+        ASSERT_EQ(batches.size(), 1u);
+        EXPECT_EQ(batches[0].instance_count, 2u);
+        rendering.Submit(renderer.Capture({.draw_items = items}), output);
+        rendering.RenderPending();
+        const auto              pixels = gfx::readback_texture(*device, queues, *bindings, *output);
+        std::array<unsigned, 2> dark{};
+        for (unsigned y = 0; y < 96; ++y)
+            for (unsigned x = 0; x < 96; ++x)
+                if (std::to_integer<unsigned>(pixels.GetData()[(y * 96 + x) * 4]) < 80) ++dark[x / 48];
+        for (auto count : dark) {
+            if (run)
+                EXPECT_GT(count, 50u);
+            else
+                EXPECT_EQ(count, 0u);
+        }
+    }
+    asset::Texture::DestroyDefaultTexture();
+}
