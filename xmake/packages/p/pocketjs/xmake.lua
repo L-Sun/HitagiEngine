@@ -2,8 +2,8 @@ package("pocketjs")
     set_homepage("https://github.com/pocket-nexus/pocketjs")
     set_description("PocketJS native UI runtime, TSX compiler and application build rule")
     set_license("MIT")
-    add_urls("https://github.com/pocket-nexus/pocketjs/archive/55e39a06868c9776f0320909ba37b187f0606d0f.tar.gz")
-    add_versions("0.14.0", "3e64f85c5a55e651dcf5f9831aa38c69741d1834b5c4c427760aa9e46a6a89fb")
+    add_urls("https://github.com/pocket-nexus/pocketjs/archive/96e5f4084c2da45d72997c443fd478bcffb92dc7.tar.gz")
+    add_versions("0.15.0", "bbedc1bf6191ddb424a465b6806c117d56c6c55672d70270e2dad0597a0a3167")
     add_configs("shared", {description = "Build shared libraries", default = false, type = "boolean", readonly = true})
     add_links("pocket_apple")
     if is_plat("windows") then
@@ -37,14 +37,8 @@ package("pocketjs")
 
         -- Install the compiler alongside the runtime, but keep application builds
         -- and their mutable caches in the consuming project's @pocketjs/ui rule.
-        io.replace("tools/build.ts",
-            'const generatedPath = join(ROOT, "framework/src/styles.generated.ts");',
-            'const generatedPath = join(process.env.POCKETJS_WORK_DIR!, "styles.generated.ts");', {plain = true})
-        io.replace("framework/compiler/jsx-plugin.ts",
-            'const CACHE_DIR = fileURLToPath(new URL("../../.cache/transforms/", import.meta.url));',
-            'const CACHE_DIR = process.env.POCKETJS_WORK_DIR! + "/transforms/";', {plain = true})
-        -- Bun's Windows resolver caches missing imports during the first pass.
-        io.writefile("framework/src/styles.generated.ts", "export const STYLE_IDS: Record<string, number> = {};\n")
+        -- Upstream writes generated styles beside each bundle and accepts
+        -- POCKET_NEXUS_CACHE_DIR for its transform cache; no compiler patch is needed.
         local sdk = package:installdir("share/pocketjs")
         os.mkdir(sdk)
         for _, entry in ipairs({"framework", "contracts", "tools", "microts/compiler", "assets/fonts",

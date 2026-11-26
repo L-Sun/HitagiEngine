@@ -23,7 +23,28 @@ struct DoubleState {
     }
 };
 
-using KeyState = DoubleState<bool>;
+// Polling may collect a complete tap before the next simulation frame.
+// Retain both edges independently of the final held state.
+struct KeyState {
+    bool current = false, previous = false, dirty = false;
+    bool pressed = false, released = false;
+
+    void Update(bool value) noexcept {
+        if (!dirty) pressed = released = false;
+        pressed |= value && !current;
+        released |= !value && current;
+        previous = current;
+        current  = value;
+        dirty    = true;
+    }
+    void ClearDirty() noexcept {
+        if (!dirty) {
+            previous = current;
+            pressed = released = false;
+        }
+        dirty = false;
+    }
+};
 struct MouseState {
     DoubleState<math::vec2f> position;
     DoubleState<math::vec2f> scroll;

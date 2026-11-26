@@ -57,9 +57,15 @@ public:
     // Zero ends the focused text-edit session. Platform implementations cancel
     // any outstanding composition before changing its owner.
     virtual void SetTextInputSession(std::uint64_t session) { m_Input->SetTextInputSession(session); }
-    virtual void SetWindowTitle(std::string_view name)                   = 0;
-    virtual void SetCursor(Cursor cursor)                                = 0;
-    virtual void SetMousePosition(const math::vec2u& position)           = 0;
+    virtual void SetWindowTitle(std::string_view name)         = 0;
+    virtual void SetCursor(Cursor cursor)                      = 0;
+    virtual void SetMousePosition(const math::vec2u& position) = 0;
+    // Requests relative movement while focused; focus loss releases the cursor
+    // and discards pending deltas. Focus return restores the requested mode.
+    // UI/menus must explicitly disable it. No desktop cursor warping is used.
+    virtual void SetRelativeMouseMode(bool enabled)                      = 0;
+    virtual bool IsRelativeMouseMode() const                             = 0;
+    virtual bool HasInputFocus() const                                   = 0;
     virtual void ResizeWindow(std::uint32_t width, std::uint32_t height) = 0;
 
     virtual auto GetWindow() const -> utils::Window    = 0;

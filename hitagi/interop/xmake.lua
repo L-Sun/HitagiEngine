@@ -40,7 +40,7 @@ if has_config("benchmarks") then
 end
 
 add_requires("usd")
-add_requires("pocketjs 0.14.0", {system = false})
+add_requires("pocketjs", {system = false})
 
 target("hitagi_interop")
     set_kind("static")

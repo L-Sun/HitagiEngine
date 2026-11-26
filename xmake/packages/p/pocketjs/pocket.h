@@ -3,7 +3,7 @@
 
 #ifdef __cplusplus
 namespace pocket {
-// PocketJS 0.14.0, commit 55e39a06868c9776f0320909ba37b187f0606d0f:
+// PocketJS 0.15.0, commit 96e5f4084c2da45d72997c443fd478bcffb92dc7:
 // contracts/spec/spec.ts defines DRAW_OP, PSM, ENUMS.GradDir and wire layouts.
 // The upstream C headers do not expose these enums. Review this adapter when
 // upgrading the pinned package, including the command lengths below.

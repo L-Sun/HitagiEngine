@@ -67,7 +67,7 @@ rule("ui")
         -- A failed build must not make partial outputs look up to date next time.
         os.tryrm(dependfile)
         progress.show(opt.progress, "${color.build.object}compiling.pocketjs %s", path.relative(entry, os.projectdir()))
-        os.vrunv(bun.program, args, {curdir = sdk, envs = {POCKETJS_WORK_DIR = workdir}})
+        os.vrunv(bun.program, args, {curdir = sdk, envs = {POCKET_NEXUS_CACHE_DIR = workdir}})
         local files = json.loadfile(inputsfile)
         table.insert(files, entry)
         table.insert(files, path.join(os.scriptdir(), "ui.lua"))

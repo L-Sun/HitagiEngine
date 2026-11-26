@@ -37,6 +37,12 @@ public:
     void PrepareFrame();
     // The active game viewport can own arrows/space without activating UI controls.
     void SetKeyboardNavigationEnabled(bool enabled);
+    // Transfer pointer ownership to gameplay without stopping UI updates.
+    // Cancels any old press; held buttons must be released before UI resumes.
+    void SetPointerInputEnabled(bool enabled);
+    // Apply before PrepareFrame. The host applies routing.relative_mouse to its
+    // window and checks channel ownership before reading gameplay input.
+    void ApplyInputRouting(const hid::InputRoutingState& routing, hid::InputLayerId layer);
     auto WantsTextInput() const noexcept -> bool;
     void LoadApp(const std::filesystem::path& javascript, const std::filesystem::path& pak, GuiAppOptions options = {});
     void PostEvent(std::string_view event);
@@ -69,6 +75,16 @@ using Runtime = std::unique_ptr<PocketApple, decltype(&pocket_apple_destroy)>;
 constexpr std::uint32_t logical_width = 960, logical_height = 540;
 constexpr double        fixed_step = 1.0 / 60.0;
 
+constexpr auto navigation_keys = std::array{
+    std::pair{hid::VirtualKeyCode::KEY_UP, Button::Up},
+    std::pair{hid::VirtualKeyCode::KEY_RIGHT, Button::Right},
+    std::pair{hid::VirtualKeyCode::KEY_DOWN, Button::Down},
+    std::pair{hid::VirtualKeyCode::KEY_LEFT, Button::Left},
+    std::pair{hid::VirtualKeyCode::KEY_ENTER, Button::Circle},
+    std::pair{hid::VirtualKeyCode::KEY_SPACE, Button::Circle},
+    std::pair{hid::VirtualKeyCode::KEY_ESCAPE, Button::Cross},
+};
+
 struct GuiContext::State {
     struct Frame {
         core::Clock clock;
@@ -77,19 +93,23 @@ struct GuiContext::State {
     };
 
     struct TextInput {
+        bool          enabled = true;
         std::uint64_t session = 0;
         math::vec4f   rect{};
         math::vec2f   caret{};
         bool          active_this_frame = false;
+        bool          routing_blur_pending = false;
     };
 
     struct Keyboard {
         bool   navigation_enabled   = true;
         Button pending_buttons      = Button::None;
-        Button text_blocked_buttons = Button::None;
+        Button blocked_buttons      = Button::None;
     };
 
     struct Pointer {
+        bool                         enabled          = true;
+        bool                         wait_for_release = false;
         math::vec2f                  position{-1, -1};
         bool                         down = false;
         std::optional<std::uint32_t> pending_touch;
@@ -153,6 +173,10 @@ void GuiContext::ApplyTextInputEffects() {
         for (float value : {rect.x, rect.y, rect.z, rect.w, caret.x, caret.y})
             if (!std::isfinite(value) || std::abs(value) > 16384) throw std::invalid_argument("Invalid text input coordinates");
         if (rect.z < 0 || rect.w < 0) throw std::invalid_argument("Invalid text field size");
+        if (!m_State->text_input.enabled) {
+            if (session) PostEvent(std::format(R"({{"type":"state","value":{{"kind":"text","session":{},"event":"blur"}}}})", session));
+            return true;
+        }
         m_App.SetTextInputSession(session);
         m_State->text_input.session = session;
         m_State->text_input.rect    = rect;
@@ -167,8 +191,47 @@ void GuiContext::ApplyTextInputEffects() {
 }
 
 void GuiContext::SetKeyboardNavigationEnabled(bool enabled) {
+    if (m_State->keyboard.navigation_enabled == enabled) return;
     m_State->keyboard.navigation_enabled = enabled;
-    if (!enabled) m_State->keyboard.pending_buttons = Button::None;
+    m_State->keyboard.pending_buttons = Button::None;
+    const auto& input = m_App.GetInputState();
+    for (const auto [key, mask] : navigation_keys) {
+        if (input.GetBool(key) || input.GetBoolNew(key) || input.GetBoolReleased(key))
+            m_State->keyboard.blocked_buttons |= mask;
+    }
+}
+
+void GuiContext::ApplyInputRouting(const hid::InputRoutingState& routing, hid::InputLayerId layer) {
+    const bool valid = layer != hid::InputLayerId::None;
+    SetPointerInputEnabled(valid && routing.pointer_owner == layer);
+    SetKeyboardNavigationEnabled(valid && routing.keyboard_owner == layer);
+    m_State->text_input.enabled = valid && routing.text_input_owner == layer;
+    if (!m_State->text_input.enabled && m_State->text_input.session) {
+        PostEvent(std::format(R"({{"type":"state","value":{{"kind":"text","session":{},"event":"blur"}}}})", m_State->text_input.session));
+        m_App.SetTextInputSession(0);
+        m_State->text_input.session = 0;
+        m_State->text_input.active_this_frame = true;
+        m_State->text_input.routing_blur_pending = true;
+        m_State->frame.accumulator = std::max(m_State->frame.accumulator, fixed_step);
+    }
+}
+
+void GuiContext::SetPointerInputEnabled(bool enabled) {
+    auto& pointer = m_State->pointer;
+    if (pointer.enabled == enabled) return;
+    pointer.enabled = enabled;
+    pointer.pending_touch.reset();
+    pointer.down             = false;
+    pointer.position         = {-1, -1};
+    const auto& input        = m_App.GetInputState();
+    pointer.wait_for_release = input.GetBool(hid::VirtualKeyCode::MOUSE_L_BUTTON) ||
+                               input.GetBoolNew(hid::VirtualKeyCode::MOUSE_L_BUTTON) ||
+                               input.GetBoolReleased(hid::VirtualKeyCode::MOUSE_L_BUTTON);
+    if (!enabled && m_State->runtime) {
+        // A release would activate a pressed control; cancel instead.
+        PostEvent(R"({"type":"pointer","event":{"kind":"cancel"}})");
+        m_State->frame.accumulator = std::max(m_State->frame.accumulator, fixed_step);
+    }
 }
 
 void GuiContext::LoadApp(const std::filesystem::path& javascript, const std::filesystem::path& pak, GuiAppOptions options) {
@@ -192,9 +255,14 @@ void GuiContext::LoadApp(const std::filesystem::path& javascript, const std::fil
     const auto source = source_buffer.Span<std::uint8_t>();
     const auto assets = assets_buffer.Span<std::uint8_t>();
 
-    auto candidate      = std::make_unique<State>();
-    candidate->options  = options;
-    candidate->viewport = {width, height};
+    auto candidate                         = std::make_unique<State>();
+    candidate->pointer.enabled             = m_State->pointer.enabled;
+    candidate->keyboard.navigation_enabled = m_State->keyboard.navigation_enabled;
+    candidate->keyboard.blocked_buttons    = m_State->keyboard.blocked_buttons;
+    candidate->pointer.wait_for_release    = m_State->pointer.wait_for_release;
+    candidate->text_input.enabled          = m_State->text_input.enabled;
+    candidate->options                     = options;
+    candidate->viewport                    = {width, height};
     candidate->runtime.reset(pocket_create_gpu(options.raster_density, width, height));
     if (!candidate->runtime)
         throw std::runtime_error(std::format("PocketJS create failed: {}", pocket_apple_last_error()));
@@ -247,6 +315,7 @@ auto GuiContext::DisplayRect(math::vec4f rect) const -> math::vec4f {
 }
 
 auto GuiContext::PointerIn(math::vec4f rect) const -> bool {
+    if (!m_State->pointer.enabled || m_State->pointer.wait_for_release) return false;
     const auto  bounds = DisplayRect(rect);
     const auto& input  = m_App.GetInputState();
     const auto  x      = input.GetFloat(hid::MouseEvent::MOVE_X);
@@ -299,8 +368,10 @@ void GuiContext::PrepareFrame() {
     const float scale_x = bounds.z / m_State->viewport.x, scale_y = bounds.w / m_State->viewport.y;
 
     auto& input                           = m_App.GetInputState();
-    m_State->text_input.active_this_frame = m_State->text_input.session != 0;
-    for (const auto& event : input.DrainTextInput()) {
+    const bool routing_blur = std::exchange(m_State->text_input.routing_blur_pending, false);
+    m_State->text_input.active_this_frame = m_State->text_input.session != 0 || routing_blur;
+    const auto text_events = m_State->text_input.enabled ? input.DrainTextInput() : std::pmr::vector<hid::TextInputEvent>{};
+    for (const auto& event : text_events) {
         if (!event.session || event.session != m_State->text_input.session) continue;
         // Escape every UTF-16 code unit, including quotes/control characters.
         std::pmr::string text;
@@ -330,42 +401,44 @@ void GuiContext::PrepareFrame() {
     using Key                   = hid::VirtualKeyCode;
     Button         buttons      = Button::None;
     Button         held_buttons = Button::None;
-    constexpr auto key_masks    = std::array{
-        std::pair{Key::KEY_UP, Button::Up},
-        std::pair{Key::KEY_RIGHT, Button::Right},
-        std::pair{Key::KEY_DOWN, Button::Down},
-        std::pair{Key::KEY_LEFT, Button::Left},
-        std::pair{Key::KEY_ENTER, Button::Circle},
-        std::pair{Key::KEY_SPACE, Button::Circle},
-        std::pair{Key::KEY_ESCAPE, Button::Cross},
-    };
     // PocketJS's portable focus controller activates with Circle and cancels with Cross.
-    for (const auto [key, mask] : key_masks) {
+    for (const auto [key, mask] : navigation_keys) {
         if (input.GetBool(key)) held_buttons |= mask;
         if (m_State->keyboard.navigation_enabled && !WantsTextInput() && input.GetBool(key)) buttons |= mask;
         if (m_State->keyboard.navigation_enabled && !WantsTextInput() && input.GetBoolNew(key)) m_State->keyboard.pending_buttons |= mask;
     }
-    if (WantsTextInput()) {
-        m_State->keyboard.text_blocked_buttons |= held_buttons;
+    if (WantsTextInput() || !m_State->keyboard.navigation_enabled) {
+        m_State->keyboard.blocked_buttons |= held_buttons;
     }
-    m_State->keyboard.text_blocked_buttons &= held_buttons;
-    buttons &= ~m_State->keyboard.text_blocked_buttons;
-    m_State->keyboard.pending_buttons &= ~m_State->keyboard.text_blocked_buttons;
+    buttons &= ~m_State->keyboard.blocked_buttons;
+    m_State->keyboard.pending_buttons &= ~m_State->keyboard.blocked_buttons;
+    m_State->keyboard.blocked_buttons &= held_buttons;
 
     const float x = (input.GetFloat(hid::MouseEvent::MOVE_X) - left) / scale_x;
     const float y = (input.GetFloat(hid::MouseEvent::MOVE_Y) - top) / scale_y;
 
-    if (m_State->options.desktop) {
+    const bool pointer_enabled = m_State->pointer.enabled && !m_State->pointer.wait_for_release;
+    if (!input.GetBool(Key::MOUSE_L_BUTTON)) m_State->pointer.wait_for_release = false;
+    if (pointer_enabled && m_State->options.desktop) {
         if (m_State->pointer.position.x != x || m_State->pointer.position.y != y) {
             PostEvent(std::format(R"({{"type":"pointer","event":{{"kind":"move","x":{},"y":{}}}}})", x, y));
             m_State->pointer.position = {x, y};
         }
-        const bool down = input.GetBool(Key::MOUSE_L_BUTTON);
-        if (down && !m_State->pointer.down && m_State->text_input.session && !math::contains(m_State->text_input.rect, {x, y})) {
+        const bool down     = input.GetBool(Key::MOUSE_L_BUTTON);
+        const bool pressed  = input.GetBoolNew(Key::MOUSE_L_BUTTON);
+        const bool released = input.GetBoolReleased(Key::MOUSE_L_BUTTON);
+        if (pressed && m_State->text_input.session && !math::contains(m_State->text_input.rect, {x, y})) {
             PostEvent(std::format(R"({{"type":"state","value":{{"kind":"text","session":{},"event":"blur"}}}})", m_State->text_input.session));
             m_App.SetTextInputSession(0);
             m_State->text_input.session = 0;
             m_State->frame.accumulator  = std::max(m_State->frame.accumulator, fixed_step);
+        }
+        // A quick tap (or release/repress) can finish between GUI frames.
+        // Publish the intermediate state before the final state so the native
+        // overlay sees an activation even when the held state did not change.
+        if (pressed && released && down == m_State->pointer.down) {
+            PostEvent(std::format(R"({{"type":"pointer","event":{{"kind":"button","x":{},"y":{},"down":{}}}}})", x, y, !down));
+            m_State->pointer.down = !down;
         }
         if (down != m_State->pointer.down) {
             // Focus loss resets both current and previous key states. Cancel it;
@@ -382,7 +455,7 @@ void GuiContext::PrepareFrame() {
     }
 
     std::optional<std::uint32_t> touch;
-    if (!m_State->options.desktop && input.GetBool(Key::MOUSE_L_BUTTON) && x >= 0 && x < m_State->viewport.x && y >= 0 && y < m_State->viewport.y) {
+    if (pointer_enabled && !m_State->options.desktop && input.GetBool(Key::MOUSE_L_BUTTON) && x >= 0 && x < m_State->viewport.x && y >= 0 && y < m_State->viewport.y) {
         // Wide PocketJS contact format: bit 31, id:8, y:10, x:10.
         touch = 0x80000000u | (static_cast<std::uint32_t>(y) << 10) | static_cast<std::uint32_t>(x);
         if (input.GetBoolNew(Key::MOUSE_L_BUTTON)) m_State->pointer.pending_touch = touch;

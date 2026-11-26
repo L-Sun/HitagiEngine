@@ -43,6 +43,19 @@ public:
     inline void UpdatePointerState(float x, float y) noexcept {
         m_MouseState.position.Update(math::vec2f{x, y});
     }
+    // Accumulates relative pointer deltas across native polling within one frame.
+    // Latched by AdvanceFrame() so multiple systems can read the frame delta
+    // without destructive consumption. Positive axes mean right and down.
+    void AddRelativeMouseDelta(math::vec2f delta) noexcept {
+        if (!m_RelativeMouseDirty) m_RelativeMouseDelta = {};
+        m_RelativeMouseDelta += delta;
+        m_RelativeMouseDirty = true;
+    }
+    void ClearRelativeMouseDelta() noexcept {
+        m_RelativeMouseDelta = {};
+        m_RelativeMouseDirty = false;
+    }
+    auto GetRelativeMouseDelta() const noexcept -> math::vec2f { return m_RelativeMouseDelta; }
     inline void UpdateWheelState(float delta_v, float delta_h) noexcept {
         m_MouseState.scroll.Update(m_MouseState.scroll.current + math::vec2f{delta_v, delta_h});
     }
@@ -71,6 +84,8 @@ public:
 private:
     std::array<KeyState, static_cast<std::size_t>(VirtualKeyCode::NUM)> m_KeyState;
     MouseState                                                          m_MouseState{};
+    math::vec2f                                                         m_RelativeMouseDelta{};
+    bool                                                                m_RelativeMouseDirty = false;
     std::u32string                                                      m_TextInput;
     bool                                                                m_TextInputDirty = false;
     std::uint64_t                                                       m_TextSession    = 0;
@@ -96,6 +111,12 @@ void InputState::AdvanceFrame() {
     m_MouseState.position.ClearDirty();
     m_MouseState.scroll.ClearDirty();
 
+    if (m_RelativeMouseDirty) {
+        m_RelativeMouseDirty = false;
+    } else {
+        m_RelativeMouseDelta = {};
+    }
+
     if (m_TextInputDirty) {
         m_TextInputDirty = false;
     } else {
@@ -104,10 +125,13 @@ void InputState::AdvanceFrame() {
 }
 
 void InputState::ResetInputState() noexcept {
+    ClearRelativeMouseDelta();
     for (auto&& state : m_KeyState) {
         state.current  = false;
         state.previous = false;
         state.dirty    = false;
+        state.pressed  = false;
+        state.released = false;
     }
 
     m_MouseState.position.previous = m_MouseState.position.current;
@@ -146,7 +170,7 @@ bool InputState::GetBoolNew(std::variant<VirtualKeyCode, MouseEvent> event) cons
     return std::visit(
         utils::Overloaded{
             [&](const VirtualKeyCode& key) -> bool {
-                return m_KeyState[static_cast<std::size_t>(key)].current && !m_KeyState[static_cast<std::size_t>(key)].previous;
+                return m_KeyState[static_cast<std::size_t>(key)].pressed;
             },
             [&](const MouseEvent& event) -> bool {
                 switch (event) {
@@ -167,7 +191,7 @@ bool InputState::GetBoolNew(std::variant<VirtualKeyCode, MouseEvent> event) cons
 
 bool InputState::GetBoolReleased(VirtualKeyCode key) const {
     const auto& state = m_KeyState[static_cast<std::size_t>(key)];
-    return !state.current && state.previous;
+    return state.released;
 }
 
 float InputState::GetFloat(std::variant<VirtualKeyCode, MouseEvent> event) const {
@@ -197,10 +221,7 @@ float InputState::GetFloatDelta(std::variant<VirtualKeyCode, MouseEvent> event) 
     return std::visit(
         utils::Overloaded{
             [&](const VirtualKeyCode& key) -> float {
-                return (m_KeyState[static_cast<std::size_t>(key)].current &&
-                        !m_KeyState[static_cast<std::size_t>(key)].previous)
-                           ? 1.0f
-                           : 0.0f;
+                return m_KeyState[static_cast<std::size_t>(key)].pressed ? 1.0f : 0.0f;
             },
             [&](const MouseEvent& event) -> float {
                 switch (event) {

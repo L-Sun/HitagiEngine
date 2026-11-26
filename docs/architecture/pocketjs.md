@@ -8,16 +8,17 @@ PocketJS is the only GUI backend. The integration runs Solid/TSX components in Q
 
 ## 1. Build and explicitly load the UI
 
-[One local XMake package](../../xmake/packages/p/pocketjs/xmake.lua), `pocketjs 0.14.0`, uses the version declared in upstream's `package.json`, pins upstream commit `55e39a06868c9776f0320909ba37b187f0606d0f` and verifies its source archive checksum. Hitagi-specific adaptations live in the package recipe and supporting files; they do not introduce a separate PocketJS version. It provides the native runtime, TSX tools and exported UI rule while keeping package installation separate from application resource compilation:
+[One local XMake package](../../xmake/packages/p/pocketjs/xmake.lua), `pocketjs 0.15.0`, uses the version declared in upstream's `package.json`, pins the upstream v0.15.0 release commit `96e5f4084c2da45d72997c443fd478bcffb92dc7` and verifies its source archive checksum. Hitagi-specific adaptations live in the package recipe and supporting files; they do not introduce a separate PocketJS version. It provides the native runtime, TSX tools and exported UI rule while keeping package installation separate from application resource compilation:
 
 - [pocketjs](../../xmake/packages/p/pocketjs/xmake.lua) calls Cargo to build the portable `pocket-apple` static library, containing QuickJS, the Rust runtime and Hitagi's DrawList/resource bridge. It installs headers and the library into XMake's package cache and declares the Windows system libraries. The historical name does not imply a UIKit dependency. `hitagi_interop` consumes it through `add_packages`; [interop.pocketjs](../../hitagi/interop/pocketjs.cppm) preserves the C ABI module bridge.
+- The locked VM dependency is `rquickjs` / `rquickjs-sys` 0.12.0, which bundles QuickJS-NG 0.15.0. PocketJS's Rust `pocket-mod::Guest` owns the runtime and context; `pocket-apple` adds the UI surface. Hitagi currently exposes the UI host C ABI, not a general-purpose gameplay scripting API.
 - The same package installs the compiler/framework and locked Bun dependencies under `share/pocketjs`. Installation does not build any Hitagi application. The recipe currently supports native Windows x64 and macOS ARM64 builds; Cargo and Bun must be on `PATH`. Cross-compilation is not implemented.
 - The package installs `pocket.h`, containing the C ABI and a handwritten C++ adapter for the pinned SDK's `contracts/spec/spec.ts`. It owns draw enums, command lengths and resource-format helpers; `interop.pocketjs` re-exports them for the draw decoder. Review these definitions against the upstream contract when upgrading PocketJS. Existing package caches need reinstallation when the adapter changes.
 - The exported [@pocketjs/ui rule](../../xmake/packages/p/pocketjs/rules/ui.lua) invokes Bun on an application's TSX entry. UI targets use `add_packages("pocketjs")`, `add_rules("@pocketjs/ui")` and the `pocketjs.entry` / `pocketjs.density` values. Output is written under `build/pocketjs/ui/`. Applications and tests explicitly depend on the bundles they use.
 
 The repository's [root TypeScript configuration](../../tsconfig.json) extends `build/pocketjs/tsconfig.json`, which the UI rule generates during XMake configuration with paths to the installed SDK and Solid types. The root config selects project TS/TSX sources and Solid JSX types for all UIs, excluding build outputs, temporary directories and local dependencies. Keep SDK paths in the generated config rather than duplicating them in application configs. Run XMake configuration/build first on a fresh checkout; no separate application `node_modules` installation is needed.
 
-The UI rule records the compiler's input manifest, including imported UI modules, fonts and resource manifests, and tracks its own script as a build input. Unchanged inputs skip bundling; missing outputs force regeneration. UI edits do not rebuild the native dependency. Compiler patches redirect the generated style mirror and transform cache to each target's `build/pocketjs/work/` directory. The installed framework has a placeholder style module for Bun's first-pass resolver; actual styles are injected into each bundle in memory. UI builds do not mutate the shared package installation or depend on `.local/pocketjs`.
+The UI rule records the compiler's input manifest, including imported UI modules, fonts and resource manifests, and tracks its own script as a build input. Unchanged inputs skip bundling; missing outputs force regeneration. UI edits do not rebuild the native dependency. Upstream writes the generated `<app>.styles.ts` mirror beside the bundle under `build/pocketjs/ui/`; the rule sets `POCKET_NEXUS_CACHE_DIR` to each target's `build/pocketjs/work/` directory for the transform cache. The installed framework supplies an empty style module; actual styles are injected into each bundle in memory. No compiler patches are needed. UI builds do not mutate the shared package installation or depend on `.local/pocketjs`.
 
 A host explicitly calls `GuiContext::LoadApp(js, pak)` to load its bundle. Construction alone does not load a UI. Loading uses a candidate runtime: a failed load preserves the previous working application, while successful loading keeps initial layout effects from the new guest.
 
@@ -61,6 +62,64 @@ The engine retains native modal-resize handling, GUI input, DrawList decoding an
 xmake build unit_tests
 xmake r unit_tests --gtest_filter="PocketGuiManagerTest.*:PocketGpuRenderTest.*:PocketDrawContractTest.*:AppTest.*"
 ```
+
+## Input ownership
+
+`hid::InputRouter` owns an explicit stack of `InputLayerDesc` values. `Push`
+returns a router-local `InputLayerId`; `Update` preserves its position, and
+`Pop` removes that ID even below the top. Zero, unknown and already-popped IDs
+return false from `Update`/`Pop`; removed IDs are never reused by that router.
+Resolve from the top down: the first claimant owns each of pointer, ordinary
+keyboard and text input. A false channel flag passes through; `modal` stops
+all remaining lower claims, including channels the modal itself does not use.
+The router leaves `InputState` untouched: consumers check the returned owner
+before reading raw input. It has no GUI or platform dependency.
+
+Relative mouse capture is permitted only when the same layer owns pointer and
+keyboard and requests `relative_mouse`. A HUD claiming the pointer therefore
+suspends gameplay capture while still passing keyboard input. The host updates
+the HUD's pointer claim from its layout hit test each frame. Use raw pointer
+coordinates and `DisplayRect()` for that decision: `PointerIn()` deliberately
+returns false when GUI pointer delivery is disabled or waiting for release.
+
+An active `InputState` text session suppresses ordinary keyboard ownership and
+relative capture. The additional `Resolve(input, ui.WantsTextInput())` guard
+covers the frame that ends editing. Text ownership is a separate claim, so a
+text field can continue receiving its session events while navigation is off.
+`GuiContext::ApplyInputRouting(state, ui_layer)` synchronizes all three GUI
+channels; losing text ownership blurs its field and leaves other owners' queued
+text events alone. Existing direct pointer/navigation setters remain available.
+Pointer handoff cancels the old press; pointer and navigation handoff both
+discard held or already-latched activation until release.
+
+```cpp
+hid::InputRouter input_router;
+const hid::InputLayerId gameplay = input_router.Push({
+    .pointer = true, .keyboard = true, .relative_mouse = true,
+});
+const hid::InputLayerId ui_layer = input_router.Push({.text_input = true});
+// On pause: Push({.pointer = true, .keyboard = true, .text_input = true, .modal = true});
+// Route the pause UI using that returned ID; Pop restores the underlying policy.
+
+// After polling native input, and before GUI preparation/gameplay:
+hid::InputRoutingState routing = input_router.Resolve(window.GetInputState(), ui.WantsTextInput());
+ui.ApplyInputRouting(routing, ui_layer);
+window.SetRelativeMouseMode(routing.relative_mouse);
+ui.PrepareFrame();
+// GUI effects may start/end text editing in this frame. Re-resolve before gameplay.
+routing = input_router.Resolve(window.GetInputState(), ui.WantsTextInput());
+window.SetRelativeMouseMode(routing.relative_mouse);
+if (routing.keyboard_owner == gameplay) {
+    // Read gameplay keys from window.GetInputState().
+}
+// Compose later uses the prepared frame as usual.
+```
+
+`InputRouterTest` covers arbitration and invalid handles. The headless
+`PocketGuiInputRoutingTest` runs a minimal guest that reports the actual native
+button masks and pointer packets, including held keys, quick taps, modal
+cancel/release, and text-session handoff. Both join the existing `unit_tests`
+target through its test-source glob.
 
 ## Windows text input and composition
 
