@@ -12,6 +12,7 @@ if is_plat("macosx") then
 else
     add_requires("vulkansdk", {configs = {utils = {"slang"}}})
 end
+add_requires("freetype", {configs = {shared = false}})
 add_requires("taskflow v4.1.0", {configs = {modules = true}})
 
 -- Only compiled libraries that we intentionally link dynamically need this setting.
@@ -40,7 +41,6 @@ if has_config("benchmarks") then
 end
 
 add_requires("usd")
-add_requires("pocketjs", {system = false})
 
 target("hitagi_interop")
     set_kind("static")
@@ -60,10 +60,8 @@ target("hitagi_interop")
     if is_plat("windows", "linux") then
         add_packages("directx-shader-compiler", {public = true})
     end
-    add_files("taskflow.cppm", "sdl.cppm", "jolt.cppm", "png.cppm", "jpeg.cppm", {public = true})
-    add_packages("taskflow", "libsdl3", "joltphysics", "libpng", "libjpeg-turbo", {public = true})
-    add_files("pocketjs.cppm", {public = true})
-    add_packages("pocketjs", {public = true})
+    add_files("taskflow.cppm", "sdl.cppm", "jolt.cppm", "png.cppm", "jpeg.cppm", "freetype.cppm", {public = true})
+    add_packages("taskflow", "libsdl3", "joltphysics", "libpng", "libjpeg-turbo", "freetype", {public = true})
     add_includedirs("..", {public = true})
     add_packages("magic_enum", "fmt", "spdlog", "vulkan-memory-allocator", {public = true})
     if has_config("profile") then
