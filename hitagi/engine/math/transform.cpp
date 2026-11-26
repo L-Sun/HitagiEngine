@@ -243,32 +243,59 @@ constexpr auto get_scaling(const Matrix<T, 4>& mat) noexcept -> Vector<T, 3> {
 template <typename T>
 constexpr auto get_rotation(const Matrix<T, 4>& transform) noexcept -> Quaternion<T> {
     Vector<T, 3> scaling = get_scaling(transform);
-    Vector<T, 3> rotation{};
+    if (scaling.x == static_cast<T>(0) || scaling.y == static_cast<T>(0) || scaling.z == static_cast<T>(0)) {
+        return Quaternion<T>::identity();
+    }
 
     if (determinant(transform) < 0) scaling = -scaling;
 
     Matrix<T, 3> m{
-        Vector<T, 3>(transform[0].xyz),
-        Vector<T, 3>(transform[1].xyz),
-        Vector<T, 3>(transform[2].xyz),
+        Vector<T, 3>(transform[0].xyz) / scaling,
+        Vector<T, 3>(transform[1].xyz) / scaling,
+        Vector<T, 3>(transform[2].xyz) / scaling,
     };
 
-    m[0] = m[0] / scaling,
-    m[1] = m[1] / scaling,
-    m[2] = m[2] / scaling,
-
-    rotation.y = -std::asin(m[2][0]);
-
-    T c = std::cos(rotation.y);
-    if (std::abs(c) > std::numeric_limits<T>::epsilon()) {
-        rotation.x = std::atan2(m[2][1], m[2][2]);
-        rotation.z = std::atan2(m[1][0], m[0][0]);
+    // Shepperd's method: direct rotation-matrix to quaternion conversion without
+    // Euler gimbal-lock singularities at pitch = +-90 deg.
+    Quaternion<T> q = Quaternion<T>::identity();
+    const T       trace = m[0][0] + m[1][1] + m[2][2];
+    if (trace > static_cast<T>(0)) {
+        const T s = static_cast<T>(2) * std::sqrt(std::max(static_cast<T>(0), trace + static_cast<T>(1)));
+        q         = {
+            (m[2][1] - m[1][2]) / s,
+            (m[0][2] - m[2][0]) / s,
+            (m[1][0] - m[0][1]) / s,
+            static_cast<T>(0.25) * s,
+        };
+    } else if (m[0][0] > m[1][1] && m[0][0] > m[2][2]) {
+        const T s = static_cast<T>(2) * std::sqrt(std::max(static_cast<T>(0), static_cast<T>(1) + m[0][0] - m[1][1] - m[2][2]));
+        q         = {
+            static_cast<T>(0.25) * s,
+            (m[0][1] + m[1][0]) / s,
+            (m[0][2] + m[2][0]) / s,
+            (m[2][1] - m[1][2]) / s,
+        };
+    } else if (m[1][1] > m[2][2]) {
+        const T s = static_cast<T>(2) * std::sqrt(std::max(static_cast<T>(0), static_cast<T>(1) + m[1][1] - m[0][0] - m[2][2]));
+        q         = {
+            (m[0][1] + m[1][0]) / s,
+            static_cast<T>(0.25) * s,
+            (m[1][2] + m[2][1]) / s,
+            (m[0][2] - m[2][0]) / s,
+        };
     } else {
-        rotation.x = static_cast<T>(0);
-        rotation.z = std::atan2(-m[1][0], m[0][0]);
+        const T s = static_cast<T>(2) * std::sqrt(std::max(static_cast<T>(0), static_cast<T>(1) + m[2][2] - m[0][0] - m[1][1]));
+        q         = {
+            (m[0][2] + m[2][0]) / s,
+            (m[1][2] + m[2][1]) / s,
+            static_cast<T>(0.25) * s,
+            (m[1][0] - m[0][1]) / s,
+        };
     }
 
-    return euler_to_quaternion(rotation);
+    const auto normalized = normalize(q);
+    const T    sign       = normalized.w < static_cast<T>(0) ? static_cast<T>(-1) : static_cast<T>(1);
+    return {sign * normalized.x, sign * normalized.y, sign * normalized.z, sign * normalized.w};
 }
 
 // Get right direction (a.k.a X-axis direction)
