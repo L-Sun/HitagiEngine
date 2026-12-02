@@ -51,6 +51,7 @@ struct Window {
         Win32,
 #endif
         SDL3,
+        Android,
     };
     Type  type;
     void* ptr;
