@@ -145,6 +145,32 @@ auto Utf8ToUtf16(std::string_view utf8) -> std::u16string {
     return out;
 }
 
+auto Utf8ByteOffsetToUtf16(std::string_view utf8, std::size_t byte_offset) -> std::int32_t {
+    const std::size_t limit = std::min(byte_offset, utf8.size());
+    std::int32_t      units = 0;
+    std::size_t       i     = 0;
+    while (i < limit) {
+        const unsigned char c0 = static_cast<unsigned char>(utf8[i]);
+        if (c0 < 0x80) {
+            ++i;
+            units += 1;
+        } else if ((c0 & 0xE0) == 0xC0) {
+            i += 2;
+            units += 1;
+        } else if ((c0 & 0xF0) == 0xE0) {
+            i += 3;
+            units += 1;
+        } else if ((c0 & 0xF8) == 0xF0) {
+            i += 4;
+            units += 2;
+        } else {
+            ++i;
+            units += 1;
+        }
+    }
+    return units;
+}
+
 }  // namespace android_detail
 
 class AndroidPlatformHost final : public PlatformHost {
@@ -158,9 +184,29 @@ public:
     void SetTextInputSession(std::uint64_t session) final {
         const auto prev = m_Input->GetTextInputSession();
         PlatformHost::SetTextInputSession(session);
+        m_HasImeSyncSnapshot = false;
         if ((prev != 0) != (session != 0) || session != 0) {
             ad::SetAndroidImeActive(m_App ? m_App->activity : nullptr, session != 0);
         }
+    }
+    void SyncTextInputState(std::string_view text, std::size_t cursor_utf8, std::size_t anchor_utf8,
+                            bool composing, std::size_t composing_start_utf8, std::size_t composing_end_utf8) final {
+        if (!m_App || !m_App->activity || m_Input->GetTextInputSession() == 0) return;
+        const auto sel_start  = android_detail::Utf8ByteOffsetToUtf16(text, anchor_utf8);
+        const auto sel_end    = android_detail::Utf8ByteOffsetToUtf16(text, cursor_utf8);
+        const auto comp_start = composing ? android_detail::Utf8ByteOffsetToUtf16(text, composing_start_utf8) : -1;
+        const auto comp_end   = composing ? android_detail::Utf8ByteOffsetToUtf16(text, composing_end_utf8) : -1;
+        if (m_HasImeSyncSnapshot && m_LastImeText == text && m_LastImeSelStart == sel_start &&
+            m_LastImeSelEnd == sel_end && m_LastImeCompStart == comp_start && m_LastImeCompEnd == comp_end) {
+            return;
+        }
+        m_HasImeSyncSnapshot = true;
+        m_LastImeText.assign(text);
+        m_LastImeSelStart  = sel_start;
+        m_LastImeSelEnd    = sel_end;
+        m_LastImeCompStart = comp_start;
+        m_LastImeCompEnd   = comp_end;
+        ad::SyncAndroidImeState(m_App->activity, text, sel_start, sel_end, comp_start, comp_end);
     }
     auto GetSoftKeyboardHeightPx() const noexcept -> std::uint32_t final {
         return ad::GetAndroidImeHeightPx();
@@ -209,8 +255,14 @@ private:
     bool               m_Pinching        = false;
     float              m_LastPinch       = 0.0f;
     int                m_ActivePointerId = -1;
-    ad::APerformanceHintSession*            m_PerfHintSession = nullptr;
+    ad::APerformanceHintSession*            m_PerfHintSession    = nullptr;
     std::chrono::steady_clock::time_point   m_LastPollTime{};
+    bool                                    m_HasImeSyncSnapshot = false;
+    std::string                             m_LastImeText;
+    std::int32_t                            m_LastImeSelStart    = -1;
+    std::int32_t                            m_LastImeSelEnd      = -1;
+    std::int32_t                            m_LastImeCompStart   = -1;
+    std::int32_t                            m_LastImeCompEnd     = -1;
 };
 
 AndroidPlatformHost::AndroidPlatformHost(PlatformConfig config)
@@ -343,7 +395,9 @@ auto AndroidPlatformHost::OnInputEvent(ad::AInputEvent* event) -> std::int32_t {
     if (!event) return 0;
     const int type = ad::AInputEvent_getType(event);
     if (type == ad::kInputEventTypeKey) {
-        if (ad::AKeyEvent_getKeyCode(event) == ad::kKeyCodeBack && ad::AKeyEvent_getAction(event) == ad::kKeyActionDown) {
+        const int key_code = ad::AKeyEvent_getKeyCode(event);
+        const int action   = ad::AKeyEvent_getAction(event);
+        if (key_code == ad::kKeyCodeBack && action == ad::kKeyActionDown) {
             if (m_Input->GetTextInputSession() != 0 || ad::GetAndroidImeHeightPx() > 0) {
                 m_Input->PushTextInput({.kind = hid::TextInputEvent::Kind::Blur});
                 SetTextInputSession(0);
@@ -351,6 +405,25 @@ auto AndroidPlatformHost::OnInputEvent(ad::AInputEvent* event) -> std::int32_t {
             }
             Quit();
             return 1;
+        }
+        if (action == ad::kKeyActionDown && m_Input->GetTextInputSession() != 0) {
+            hid::VirtualKeyCode vk = hid::VirtualKeyCode::NONE;
+            switch (key_code) {
+                case ad::kKeyCodeDpadLeft:    vk = hid::VirtualKeyCode::KEY_LEFT; break;
+                case ad::kKeyCodeDpadRight:   vk = hid::VirtualKeyCode::KEY_RIGHT; break;
+                case ad::kKeyCodeMoveHome:    vk = hid::VirtualKeyCode::KEY_HOME; break;
+                case ad::kKeyCodeMoveEnd:     vk = hid::VirtualKeyCode::KEY_END; break;
+                case ad::kKeyCodeDel:         vk = hid::VirtualKeyCode::KEY_BACKSPACE; break;
+                case ad::kKeyCodeForwardDel:  vk = hid::VirtualKeyCode::KEY_DELETE; break;
+                case ad::kKeyCodeEnter:
+                case ad::kKeyCodeNumpadEnter: vk = hid::VirtualKeyCode::KEY_ENTER; break;
+                case ad::kKeyCodeEscape:      vk = hid::VirtualKeyCode::KEY_ESCAPE; break;
+                default: break;
+            }
+            if (vk != hid::VirtualKeyCode::NONE) {
+                m_Input->PushTextInput({.kind = hid::TextInputEvent::Kind::Key, .key = static_cast<std::uint32_t>(vk)});
+                return 1;
+            }
         }
         return 0;
     }
@@ -472,6 +545,8 @@ void AndroidPlatformHost::PollEvents() {
                     case ad::kImeKeyLeft:      vk = hid::VirtualKeyCode::KEY_LEFT; break;
                     case ad::kImeKeyRight:     vk = hid::VirtualKeyCode::KEY_RIGHT; break;
                     case ad::kImeKeyEscape:    vk = hid::VirtualKeyCode::KEY_ESCAPE; break;
+                    case ad::kImeKeyHome:      vk = hid::VirtualKeyCode::KEY_HOME; break;
+                    case ad::kImeKeyEnd:       vk = hid::VirtualKeyCode::KEY_END; break;
                     default: break;
                 }
                 if (vk != hid::VirtualKeyCode::NONE) {
@@ -483,6 +558,12 @@ void AndroidPlatformHost::PollEvents() {
             }
             case ad::AndroidImeEvent::Kind::Blur:
                 te.kind = hid::TextInputEvent::Kind::Blur;
+                m_Input->PushTextInput(std::move(te));
+                break;
+            case ad::AndroidImeEvent::Kind::Select:
+                te.kind   = hid::TextInputEvent::Kind::Select;
+                te.caret  = ev.caret;
+                te.anchor = ev.key_code > 0 ? static_cast<std::uint32_t>(ev.key_code) : 0u;
                 m_Input->PushTextInput(std::move(te));
                 break;
         }

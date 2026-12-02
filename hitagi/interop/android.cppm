@@ -97,6 +97,15 @@ inline constexpr int kMotionActionPointerDown   = AMOTION_EVENT_ACTION_POINTER_D
 inline constexpr int kMotionActionPointerUp     = AMOTION_EVENT_ACTION_POINTER_UP;
 inline constexpr int kKeyActionDown             = AKEY_EVENT_ACTION_DOWN;
 inline constexpr int kKeyCodeBack               = AKEYCODE_BACK;
+inline constexpr int kKeyCodeDpadLeft           = AKEYCODE_DPAD_LEFT;
+inline constexpr int kKeyCodeDpadRight          = AKEYCODE_DPAD_RIGHT;
+inline constexpr int kKeyCodeDel                = AKEYCODE_DEL;
+inline constexpr int kKeyCodeForwardDel         = AKEYCODE_FORWARD_DEL;
+inline constexpr int kKeyCodeMoveHome           = AKEYCODE_MOVE_HOME;
+inline constexpr int kKeyCodeMoveEnd            = AKEYCODE_MOVE_END;
+inline constexpr int kKeyCodeEnter              = AKEYCODE_ENTER;
+inline constexpr int kKeyCodeNumpadEnter        = AKEYCODE_NUMPAD_ENTER;
+inline constexpr int kKeyCodeEscape             = AKEYCODE_ESCAPE;
 
 // Logging
 inline void log_info(const char* tag, const char* msg) { __android_log_write(ANDROID_LOG_INFO, tag, msg); }
@@ -157,6 +166,7 @@ struct AndroidImeEvent {
         End    = 3,
         Key    = 4,
         Blur   = 5,
+        Select = 6,
     };
     Kind          kind     = Kind::Commit;
     std::string   utf8;
@@ -170,6 +180,8 @@ inline constexpr std::int32_t kImeKeyEnter     = 3;
 inline constexpr std::int32_t kImeKeyLeft      = 4;
 inline constexpr std::int32_t kImeKeyRight     = 5;
 inline constexpr std::int32_t kImeKeyEscape    = 6;
+inline constexpr std::int32_t kImeKeyHome      = 7;
+inline constexpr std::int32_t kImeKeyEnd       = 8;
 
 namespace ime_detail {
 inline std::mutex                   g_ImeMutex;
@@ -241,6 +253,38 @@ inline void SetAndroidImeActive(ANativeActivity* activity, bool active) noexcept
         ::jmethodID mid = cls ? env->GetMethodID(cls, "setHitagiImeActive", "(Z)V") : nullptr;
         if (mid) {
             env->CallVoidMethod(activity->clazz, mid, static_cast<::jboolean>(active ? JNI_TRUE : JNI_FALSE));
+        }
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->PopLocalFrame(nullptr);
+    }
+    if (attached) activity->vm->DetachCurrentThread();
+}
+
+inline void SyncAndroidImeState(ANativeActivity* activity, std::string_view utf8,
+                                std::int32_t sel_start_utf16, std::int32_t sel_end_utf16,
+                                std::int32_t comp_start_utf16, std::int32_t comp_end_utf16) noexcept {
+    if (!activity || !activity->vm || !activity->clazz) return;
+    ::JNIEnv*  env      = nullptr;
+    bool       attached = false;
+    const auto gres     = activity->vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+    if (gres == JNI_EDETACHED) {
+        if (activity->vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return;
+        attached = true;
+    } else if (gres != JNI_OK || !env) {
+        return;
+    }
+    if (env->PushLocalFrame(8) == 0) {
+        ::jclass    cls = env->GetObjectClass(activity->clazz);
+        ::jmethodID mid = cls ? env->GetMethodID(cls, "syncHitagiImeState", "([BIIII)V") : nullptr;
+        if (mid) {
+            ::jbyteArray arr = env->NewByteArray(static_cast<::jsize>(utf8.size()));
+            if (arr && !utf8.empty()) {
+                env->SetByteArrayRegion(arr, 0, static_cast<::jsize>(utf8.size()),
+                                        reinterpret_cast<const ::jbyte*>(utf8.data()));
+            }
+            env->CallVoidMethod(activity->clazz, mid, arr,
+                                static_cast<::jint>(sel_start_utf16), static_cast<::jint>(sel_end_utf16),
+                                static_cast<::jint>(comp_start_utf16), static_cast<::jint>(comp_end_utf16));
         }
         if (env->ExceptionCheck()) env->ExceptionClear();
         env->PopLocalFrame(nullptr);

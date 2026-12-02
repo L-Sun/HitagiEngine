@@ -370,6 +370,8 @@ public:
                 item.composing = false;
             }
             item.editing = true;
+            m_App.SyncTextInputState(item.label, item.caret, m_Edit.composing ? item.caret : m_Edit.anchor,
+                                     item.composing, item.sel_start, item.sel_end);
         }
         result.focused = m_TextFocus == item.id;
         return result;

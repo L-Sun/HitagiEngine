@@ -318,6 +318,19 @@ TEST_F(UiContextTest, TextFieldPointerClickRepositionsCaretForUtf8DeletionAndIns
     host.GetInputState().PushTextInput({.kind = hid::TextInputEvent::Kind::Commit, .text = u"呀"});
     EXPECT_TRUE(frame().changed);
     EXPECT_EQ(value, "呀好初音!");
+
+    // Mobile IME spacebar-swipe setSelection(1, 1) (UTF-16 index 1 = after '呀') + Backspace deletes '呀'.
+    host.GetInputState().PushTextInput({.kind = hid::TextInputEvent::Kind::Select, .caret = 1, .anchor = 1});
+    host.GetInputState().PushTextInput({.kind = hid::TextInputEvent::Kind::Key, .key = static_cast<unsigned>(Key::KEY_BACKSPACE)});
+    EXPECT_TRUE(frame().changed);
+    EXPECT_EQ(value, "好初音!");
+
+    // IME arrow navigation (KEY_RIGHT x 2) + Backspace deletes '初'.
+    host.GetInputState().PushTextInput({.kind = hid::TextInputEvent::Kind::Key, .key = static_cast<unsigned>(Key::KEY_RIGHT)});
+    host.GetInputState().PushTextInput({.kind = hid::TextInputEvent::Kind::Key, .key = static_cast<unsigned>(Key::KEY_RIGHT)});
+    host.GetInputState().PushTextInput({.kind = hid::TextInputEvent::Kind::Key, .key = static_cast<unsigned>(Key::KEY_BACKSPACE)});
+    EXPECT_TRUE(frame().changed);
+    EXPECT_EQ(value, "好音!");
 }
 
 TEST_F(UiContextTest, KeyboardNavigationAndHeldKeysCannotCrossRoutingBoundary) {

@@ -19,12 +19,14 @@ struct TextInputEvent {
         Commit,
         End,
         Key,
-        Blur
+        Blur,
+        Select
     };
     Kind                            kind    = Kind::Commit;
     std::uint64_t                   session = 0;
     std::u16string                  text;
-    std::uint32_t                   caret = 0;
+    std::uint32_t                   caret   = 0;
+    std::uint32_t                   anchor  = 0;
     std::pmr::vector<std::uint8_t>  attributes;
     std::pmr::vector<std::uint32_t> clauses;
     std::uint32_t                   key     = 0;

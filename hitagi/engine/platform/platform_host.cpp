@@ -59,6 +59,17 @@ public:
     // Zero ends the focused text-edit session. Platform implementations cancel
     // any outstanding composition before changing its owner.
     virtual void SetTextInputSession(std::uint64_t session) { m_Input->SetTextInputSession(session); }
+    // Keep platform IME shadow text/selection synchronized (UTF-8 text & byte offsets) so mobile
+    // IMEs (spacebar swipe, setSelection, cursor arrows) stay accurate with in-app edits & taps.
+    virtual void SyncTextInputState(std::string_view text, std::size_t cursor_utf8, std::size_t anchor_utf8,
+                                    bool composing, std::size_t composing_start_utf8, std::size_t composing_end_utf8) {
+        (void)text;
+        (void)cursor_utf8;
+        (void)anchor_utf8;
+        (void)composing;
+        (void)composing_start_utf8;
+        (void)composing_end_utf8;
+    }
     virtual auto GetSoftKeyboardHeightPx() const noexcept -> std::uint32_t { return 0; }
     virtual void SetWindowTitle(std::string_view name) = 0;
     virtual void SetCursor(Cursor cursor)                      = 0;

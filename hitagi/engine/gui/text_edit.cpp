@@ -127,8 +127,24 @@ public:
                 CancelComposition();
                 result.blurred = true;
                 break;
+            case Kind::Select:
+                CancelComposition();
+                anchor = Utf16ToUtf8Offset(text, event.anchor);
+                cursor = Utf16ToUtf8Offset(text, event.caret);
+                break;
         }
         return result;
+    }
+    static auto Utf16ToUtf8Offset(std::string_view utf8, std::uint32_t utf16_units) -> std::size_t {
+        std::size_t   pos   = 0;
+        std::uint32_t units = 0;
+        while (pos < utf8.size() && units < utf16_units) {
+            const auto        next = Next(utf8, pos);
+            const std::size_t len  = next - pos;
+            units += (len >= 4) ? 2u : 1u;
+            pos = next;
+        }
+        return pos;
     }
     static auto Previous(std::string_view text, std::size_t position) -> std::size_t {
         if (!position) return 0;
