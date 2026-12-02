@@ -1,6 +1,6 @@
 option("ispc")
     set_description("Enable or disable ispc for building math library")
-    set_default(true)
+    set_default(not is_plat("android"))
     set_showmenu(true)
     add_defines("USE_ISPC")
 option_end()

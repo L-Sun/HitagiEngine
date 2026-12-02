@@ -27,6 +27,7 @@ target("engine")
 
     if is_plat("windows") then
         add_syslinks("Ole32", "winmm", "imm32", "User32", {public = true})
+        remove_files("platform/android_platform_host.cpp")
     else
         remove_files("gfx/dx12/*.cppm")
         remove_files("gfx/dx12/*.cpp")
@@ -36,10 +37,18 @@ target("engine")
         remove_files("gfx/metal/*.cppm", "gfx/metal/*.cpp")
     end
 
+    if is_plat("android") then
+        remove_files("platform/win32_platform_host.cpp", "platform/sdl_platform_host.cpp")
+        add_syslinks("android", "log", "vulkan", "aaudio", {public = true})
+    elseif not is_plat("windows") then
+        remove_files("platform/android_platform_host.cpp")
+    end
+
     if is_plat("linux") then
         add_syslinks("pthread", {public = true})
     end
 
+if not is_plat("android") then
 target("unit_tests")
     set_default(true)
     set_group("test")
@@ -70,4 +79,5 @@ if has_config("benchmarks") then
             add_includedirs("test")
             add_files("test/test_utils.cppm", source)
     end
+end
 end

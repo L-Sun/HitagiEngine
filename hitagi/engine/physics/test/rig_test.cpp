@@ -104,3 +104,32 @@ TEST(RigWorldTest, AsymmetricAngularLimitsPreserveAuthoredConvention) {
     }
 
 }
+
+TEST(RigWorldTest, StiffSpringRingWithPinnedRootStaysBoundedOverTime) {
+    // Regression test: stiff angular springs (k=30 on light cloth panels) paired with
+    // bone-pinned mode=2 roots under contact must stay damped and bounded over time.
+    std::vector<RigBody> bodies{
+        {.mode = 0, .shape = 0, .size = math::vec3f(0.5f), .bind = math::mat4f::identity()},
+        {.mode = 2, .shape = 1, .size = math::vec3f(0.25f, 0.25f, 0.1f), .bind = math::translate(math::vec3f(0, -0.4f, 0)), .mass = 1.0f, .linear_damping = 0.1f, .angular_damping = 0.99f},
+        {.mode = 1, .shape = 1, .size = math::vec3f(0.25f, 0.25f, 0.1f), .bind = math::translate(math::vec3f(0, -0.9f, 0)), .mass = 0.3f, .linear_damping = 0.99f, .angular_damping = 0.99f},
+    };
+    RigJoint j0{.a = 0, .b = 1, .bind = math::translate(math::vec3f(0, -0.2f, 0)), .angular_min = math::vec3f(-0.5f), .angular_max = math::vec3f(0.5f)};
+    RigJoint j1{.a = 1, .b = 2, .bind = math::translate(math::vec3f(0, -0.65f, 0)), .angular_min = math::vec3f(-0.5f), .angular_max = math::vec3f(0.5f), .angular_spring = math::vec3f(30.0f)};
+    RigWorld                 world(bodies, std::vector{j0, j1}, math::vec3f(0, -98.0f, 0));
+    std::vector<math::mat4f> anchors{bodies[0].bind, bodies[1].bind, bodies[2].bind};
+    world.Reset(anchors);
+    for (unsigned i = 0; i < 120; ++i) {
+        world.Step(anchors, 1.0f / 120.0f);
+        world.SetPosition(1, math::vec3f(0, -0.4f, 0));
+    }
+    math::vec3f prev = (world.Pose(2) * math::vec4f(0, 0, 0, 1)).xyz;
+    float       max_dp = 0.0f;
+    for (unsigned i = 0; i < 600; ++i) {
+        world.Step(anchors, 1.0f / 120.0f);
+        world.SetPosition(1, math::vec3f(0, -0.4f, 0));
+        const math::vec3f cur = (world.Pose(2) * math::vec4f(0, 0, 0, 1)).xyz;
+        max_dp                = std::max(max_dp, (cur - prev).norm());
+        prev                  = cur;
+    }
+    EXPECT_LT(max_dp, 0.01f);
+}

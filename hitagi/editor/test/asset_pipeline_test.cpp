@@ -107,7 +107,7 @@ TEST_F(AssetPipelineTest, ImportsUsdTransformOpsIntoColumnVectorMatrices) {
     {
         std::ofstream file(path);
         file << R"USD(#usda 1.0
-(defaultPrim = "Root")
+(defaultPrim = "Root"; metersPerUnit = 1)
 def Xform "Root" {
     double3 xformOp:translate = (10, 0, 0)
     uniform token[] xformOpOrder = ["xformOp:translate"]

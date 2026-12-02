@@ -235,11 +235,19 @@ auto Material::ValidateBindings() const -> std::pmr::vector<std::pmr::string> {
         for (const MaterialBinding& binding : pass.bindings) {
             const auto parameter = std::ranges::find(m_Parameters, binding.name, &MaterialParameter::name);
             if (parameter == m_Parameters.end() || parameter->value.index() != binding.default_value.index()) {
-                errors.emplace_back(std::format(
-                    "Material '{}', pass '{}', binding '{}': expected {}, got {}; contract default will be used at runtime",
-                    GetName(), pass.pass_contract, binding.name,
-                    MaterialParameterTypeName(binding.default_value),
-                    parameter == m_Parameters.end() ? "missing parameter" : MaterialParameterTypeName(parameter->value)));
+                std::pmr::string msg;
+                msg += "Material '";
+                msg += GetName();
+                msg += "', pass '";
+                msg += pass.pass_contract;
+                msg += "', binding '";
+                msg += binding.name;
+                msg += "': expected ";
+                msg += MaterialParameterTypeName(binding.default_value);
+                msg += ", got ";
+                msg += (parameter == m_Parameters.end() ? std::string_view("missing parameter") : MaterialParameterTypeName(parameter->value));
+                msg += "; contract default will be used at runtime";
+                errors.emplace_back(std::move(msg));
             }
         }
     }

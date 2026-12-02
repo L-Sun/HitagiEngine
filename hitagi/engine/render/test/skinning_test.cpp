@@ -193,6 +193,7 @@ TEST_P(SkinningRendererTest, ComputeMatchesCpuReferenceAndConservativeBounds) {
         }
         ASSERT_TRUE(graph.Compile());
         graph.Execute();
+        graph.WaitIdle();
         for (std::size_t i = 0; i < attributes.size(); ++i) {
             const auto expected = reference->GetAttributeData(attributes[i])->get().cpu_buffer.Span<const math::vec3f>();
             const auto* actual = reinterpret_cast<const math::vec3f*>(readbacks[i]->Map());
@@ -307,5 +308,128 @@ TEST_P(SkinningRendererTest, AllRenderersKeepSharedMeshInstanceStreamsAndSubmitt
             EXPECT_GT(red(48), 230u) << "right instance, renderer=" << kind;
         EXPECT_TRUE(mesh->sub_meshes[0].material->GetPasses()[0].pipeline->GetDesc().vertex_input_layout.empty());
         EXPECT_LT(red(32), 10u) << "bind pose must not be drawn, renderer=" << kind;
+    }
+}
+
+TEST_P(SkinningRendererTest, BlendShapePlusSkinningMatchesCpuReference) {
+    core::JobSystem            jobs;
+    auto                       device   = gfx::create_device(GetParam());
+    gfx::CommandQueues         queues(*device);
+    auto                       bindings = gfx::BindlessUtils::Create(*device);
+    gfx::ShaderCompiler        compiler("GPU blendshape skin reference");
+    asset::ResourceLoadContext context{*device, queues, *bindings, compiler};
+    render::GpuSkinning        skinning;
+    hitagi::rg::RenderGraph    graph(*device, queues, *bindings);
+
+    constexpr std::size_t    count = 65;
+    asset::VertexArray::Data data;
+    data[asset::VertexAttribute::Position] = core::Buffer(count * sizeof(math::vec3f));
+    data[asset::VertexAttribute::Normal]   = core::Buffer(count * sizeof(math::vec3f));
+    data[asset::VertexAttribute::BlendIndex]  = core::Buffer(count * sizeof(math::vec4u));
+    data[asset::VertexAttribute::BlendWeight] = core::Buffer(count * sizeof(math::vec4f));
+    {
+        auto pos = data[asset::VertexAttribute::Position].Span<math::vec3f>();
+        auto nrm = data[asset::VertexAttribute::Normal].Span<math::vec3f>();
+        auto idx = data[asset::VertexAttribute::BlendIndex].Span<math::vec4u>();
+        auto wgt = data[asset::VertexAttribute::BlendWeight].Span<math::vec4f>();
+        for (std::size_t i = 0; i < count; ++i) {
+            pos[i] = {float(i) * 0.02f - 0.6f, 0.1f * std::sin(float(i)), 0.25f};
+            nrm[i] = math::normalize(math::vec3f{0.1f, 0.2f, 0.95f});
+            idx[i] = {0, 1, 0, 0};
+            const float a = float(i % 5) * 0.2f;
+            wgt[i] = {1.0f - a, a, 0.0f, 0.0f};
+        }
+    }
+    core::Buffer index_data(3 * sizeof(std::uint16_t));
+    {
+        auto idx = index_data.Span<std::uint16_t>();
+        idx[0] = 0;
+        idx[1] = 1;
+        idx[2] = 2;
+    }
+
+    asset::BlendShapeTargetInput smile{.name = "smile"};
+    asset::BlendShapeTargetInput open_a{.name = "mouth_a"};
+    for (std::uint32_t i = 0; i < count; ++i) {
+        if (i % 2 == 0) {
+            smile.vertex_indices.push_back(i);
+            smile.position_deltas.push_back({0.05f, 0.08f, -0.02f});
+            smile.normal_deltas.push_back({0.15f, 0.10f, -0.05f});
+        }
+        if (i % 3 == 0) {
+            open_a.vertex_indices.push_back(i);
+            open_a.position_deltas.push_back({-0.02f, -0.12f, 0.04f});
+            open_a.normal_deltas.push_back({0.0f, -0.20f, 0.05f});
+        }
+    }
+    const std::array targets{smile, open_a};
+    auto             blend_shapes = std::make_shared<asset::BlendShapes>(count, targets, "FaceMorphs");
+    auto             vertices     = std::make_shared<asset::VertexArray>(count, std::move(data), "FaceVerts");
+    auto             mesh         = std::make_shared<asset::Mesh>(
+        vertices, std::make_shared<asset::IndexArray>(asset::IndexType::UINT16, std::move(index_data)),
+        std::pmr::vector<asset::Mesh::SubMesh>{{.index_count = 3}}, "FaceMesh", blend_shapes);
+
+    asset::Scene scene("BlendShapeParity");
+    auto&        em   = scene.GetWorld().GetEntityManager();
+    auto         j0   = em.Create(asset::Transform(math::translate(math::vec3f{0.2f, -0.1f, 0.0f}) * math::rotate_y(0.35f) * math::rotate_x(0.1f)), asset::RelationShip{}, asset::MetaInfo("J0"));
+    auto         j1   = em.Create(asset::Transform(math::translate(math::vec3f{-0.1f, 0.25f, 0.1f}) * math::rotate_z(0.3f) * math::rotate_y(-0.25f)), asset::RelationShip{j0}, asset::MetaInfo("J1"));
+    auto         skin = std::make_shared<asset::Skin>(std::vector<math::mat4f>{math::mat4f::identity(), math::translate(math::vec3f{0.0f, -0.1f, 0.0f})}, "FaceSkin");
+    auto         ent  = em.Create(asset::Transform{}, asset::RelationShip{}, asset::MetaInfo("Face"), asset::MeshComponent{mesh},
+                                  asset::SkinnedMesh{.skin = skin, .joints = {j0, j1}, .cpu_deformation = true});
+
+    for (const auto [w0, w1] : std::array<std::pair<float, float>, 3>{{{0.0f, 0.0f}, {1.0f, 0.0f}, {0.6f, 0.4f}}}) {
+        auto& skinned = ent.Get<asset::SkinnedMesh>();
+        ASSERT_TRUE(skinned.SetMorphWeight(*mesh, "smile", w0));
+        ASSERT_TRUE(skinned.SetMorphWeight(*mesh, "mouth_a", w1));
+        scene.GetWorld().Update(jobs);
+
+        ASSERT_TRUE(skinned.pose);
+        ASSERT_TRUE(skinned.deformed_vertices);
+        const auto cpu_pos = skinned.deformed_vertices->GetAttributeData(asset::VertexAttribute::Position)->get().cpu_buffer.Span<const math::vec3f>();
+        const auto cpu_nrm = skinned.deformed_vertices->GetAttributeData(asset::VertexAttribute::Normal)->get().cpu_buffer.Span<const math::vec3f>();
+
+        skinning.BeginFrame();
+        const auto streams = skinning.Build(graph, context, mesh->vertices, skinned.pose);
+        auto       pos_out = gfx::GPUBuffer::Create(*device, {.name = "MorphPosReadback", .size = count * sizeof(math::vec3f), .usages = gfx::GPUBufferUsageFlags::CopyDst | gfx::GPUBufferUsageFlags::MapRead});
+        auto       nrm_out = gfx::GPUBuffer::Create(*device, {.name = "MorphNrmReadback", .size = count * sizeof(math::vec3f), .usages = gfx::GPUBufferUsageFlags::CopyDst | gfx::GPUBufferUsageFlags::MapRead});
+        const auto src_pos = streams[asset::VertexAttribute::Position];
+        const auto src_nrm = streams[asset::VertexAttribute::Normal];
+        const auto pos_dst = graph.Import(pos_out);
+        const auto nrm_dst = graph.Import(nrm_out);
+        rg::CopyPassBuilder copy(graph);
+        copy.SetName("ReadbackMorphSkin");
+        copy.AllowPassCulling(false);
+        copy.BufferToBuffer(src_pos, pos_dst);
+        copy.BufferToBuffer(src_nrm, nrm_dst);
+        copy.SetExecutor([src_pos, src_nrm, pos_dst, nrm_dst](const rg::RenderGraph&, const rg::CopyPassNode& pass) {
+            pass.GetCmd().CopyBuffer(pass.Resolve(src_pos), 0, pass.Resolve(pos_dst), 0, count * sizeof(math::vec3f));
+            pass.GetCmd().CopyBuffer(pass.Resolve(src_nrm), 0, pass.Resolve(nrm_dst), 0, count * sizeof(math::vec3f));
+        });
+        copy.Finish();
+        ASSERT_TRUE(graph.Compile());
+        graph.Execute();
+        graph.WaitIdle();
+        graph.ClearImportedResources();
+
+        const auto* gpu_pos = reinterpret_cast<const math::vec3f*>(pos_out->Map());
+        const auto* gpu_nrm = reinterpret_cast<const math::vec3f*>(nrm_out->Map());
+        const float tol     = (w0 == 0.0f && w1 == 0.0f) ? 1e-5f : 1e-4f;
+        for (std::size_t i = 0; i < count; ++i) {
+            EXPECT_NEAR(gpu_pos[i].x, cpu_pos[i].x, tol) << "v=" << i << " w=(" << w0 << "," << w1 << ")";
+            EXPECT_NEAR(gpu_pos[i].y, cpu_pos[i].y, tol) << "v=" << i << " w=(" << w0 << "," << w1 << ")";
+            EXPECT_NEAR(gpu_pos[i].z, cpu_pos[i].z, tol) << "v=" << i << " w=(" << w0 << "," << w1 << ")";
+            EXPECT_NEAR(gpu_nrm[i].x, cpu_nrm[i].x, tol) << "v=" << i << " w=(" << w0 << "," << w1 << ")";
+            EXPECT_NEAR(gpu_nrm[i].y, cpu_nrm[i].y, tol) << "v=" << i << " w=(" << w0 << "," << w1 << ")";
+            EXPECT_NEAR(gpu_nrm[i].z, cpu_nrm[i].z, tol) << "v=" << i << " w=(" << w0 << "," << w1 << ")";
+            // Conservative pose bounds must contain every deformed vertex.
+            EXPECT_GE(cpu_pos[i].x, skinned.pose->bounds.min_point.x - 1e-4f);
+            EXPECT_GE(cpu_pos[i].y, skinned.pose->bounds.min_point.y - 1e-4f);
+            EXPECT_GE(cpu_pos[i].z, skinned.pose->bounds.min_point.z - 1e-4f);
+            EXPECT_LE(cpu_pos[i].x, skinned.pose->bounds.max_point.x + 1e-4f);
+            EXPECT_LE(cpu_pos[i].y, skinned.pose->bounds.max_point.y + 1e-4f);
+            EXPECT_LE(cpu_pos[i].z, skinned.pose->bounds.max_point.z + 1e-4f);
+        }
+        pos_out->UnMap();
+        nrm_out->UnMap();
     }
 }

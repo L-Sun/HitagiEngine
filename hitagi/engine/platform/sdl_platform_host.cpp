@@ -31,6 +31,9 @@ public:
     void SetWindowTitle(std::string_view name) final;
     void SetCursor(Cursor cursor) final;
     void SetMousePosition(const math::vec2u& position) final;
+    void SetRelativeMouseMode(bool enabled) final;
+    bool IsRelativeMouseMode() const final { return m_RelativeActive; }
+    bool HasInputFocus() const final { return (SDL_GetWindowFlags(m_Window) & SDL_WINDOW_INPUT_FOCUS) != 0; }
     void ResizeWindow(std::uint32_t width, std::uint32_t height) final;
 
     auto GetWindow() const -> utils::Window final;
@@ -45,6 +48,7 @@ public:
     inline bool IsQuit() const final { return m_Quit; }
 
 private:
+    void        UpdateRelativeMouseMode();
     static bool WatchLiveResize(void* userdata, SDL_Event* event) noexcept;
 
     SDL_Window* m_Window = nullptr;
@@ -52,9 +56,13 @@ private:
     std::map<Cursor, SDL_Cursor*> m_Cursors;
     bool                          m_Composing = false;
 
-    bool m_Quit        = false;
-    bool m_SizeChanged = false;
-    bool m_Minimized   = false;
+    bool   m_Quit              = false;
+    bool   m_SizeChanged       = false;
+    bool   m_Minimized         = false;
+    bool   m_RelativeRequested = false;
+    bool   m_RelativeActive    = false;
+    bool   m_FocusLost         = false;
+    Cursor m_Cursor            = Cursor::Arrow;
 };
 
 SDLPlatformHost::SDLPlatformHost(PlatformConfig config) : PlatformHost(std::move(config)) {
@@ -102,6 +110,7 @@ bool SDLPlatformHost::WatchLiveResize(void* userdata, SDL_Event* event) noexcept
 }
 
 SDLPlatformHost::~SDLPlatformHost() {
+    SetRelativeMouseMode(false);
     SDL_RemoveEventWatch(WatchLiveResize, this);
     for (const auto& [_, cursor] : m_Cursors) SDL_DestroyCursor(cursor);
     SDL_DestroyWindow(m_Window);
@@ -370,7 +379,11 @@ void SDLPlatformHost::PollEvents() {
     while (SDL_PollEvent(&event)) {
         switch (event.type) {
             case SDL_EVENT_MOUSE_MOTION:
-                m_Input->UpdatePointerState(event.motion.x * GetDpiRatio(), event.motion.y * GetDpiRatio());
+                if (event.motion.windowID != SDL_GetWindowID(m_Window)) break;
+                if (m_RelativeActive && HasInputFocus())
+                    m_Input->AddRelativeMouseDelta({event.motion.xrel, event.motion.yrel});
+                else
+                    m_Input->UpdatePointerState(event.motion.x * GetDpiRatio(), event.motion.y * GetDpiRatio());
                 break;
             case SDL_EVENT_MOUSE_WHEEL:
                 m_Input->UpdateWheelState(event.wheel.y, event.wheel.x);
@@ -416,9 +429,17 @@ void SDLPlatformHost::PollEvents() {
                 break;
             }
             case SDL_EVENT_WINDOW_FOCUS_LOST:
+                if (event.window.windowID != SDL_GetWindowID(m_Window)) break;
+                m_FocusLost = true;
+                UpdateRelativeMouseMode();
                 m_Input->PushTextInput({.kind = hid::TextInputEvent::Kind::Blur});
                 SetTextInputSession(0);
                 m_Input->ResetInputState();
+                break;
+            case SDL_EVENT_WINDOW_FOCUS_GAINED:
+                if (event.window.windowID != SDL_GetWindowID(m_Window)) break;
+                m_FocusLost = false;
+                UpdateRelativeMouseMode();
                 break;
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
             case SDL_EVENT_QUIT:
@@ -446,7 +467,26 @@ void SDLPlatformHost::PollEvents() {
         }
     }
 
+    UpdateRelativeMouseMode();
     PlatformHost::PollEvents();
+}
+
+void SDLPlatformHost::SetRelativeMouseMode(bool enabled) {
+    if (m_RelativeRequested != enabled) m_Input->ClearRelativeMouseDelta();
+    m_RelativeRequested = enabled;
+    UpdateRelativeMouseMode();
+}
+
+void SDLPlatformHost::UpdateRelativeMouseMode() {
+    const bool active = m_RelativeRequested && HasInputFocus() && !m_FocusLost && !m_Minimized && !m_Quit;
+    if (active == m_RelativeActive) return;
+    if (!SDL_SetWindowRelativeMouseMode(m_Window, active)) {
+        m_Logger->warn("Could not update relative mouse input: {}", SDL_GetError());
+        return;
+    }
+    m_RelativeActive = active;
+    m_Input->ClearRelativeMouseDelta();
+    SetCursor(m_Cursor);
 }
 
 void SDLPlatformHost::SetTextInputSession(std::uint64_t session) {
@@ -469,6 +509,8 @@ void SDLPlatformHost::SetWindowTitle(std::string_view name) {
 }
 
 void SDLPlatformHost::SetCursor(Cursor cursor) {
+    m_Cursor = cursor;
+    if (m_RelativeActive) return;
     if (cursor == Cursor::None) {
         SDL_HideCursor();
         return;

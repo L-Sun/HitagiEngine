@@ -78,8 +78,7 @@ Surface DefaultSurface() {
     s.alpha_cutoff = 0.5;
     return s;
 }
-Surface Evaluate<M : IMaterial>(float2 uv, float3 normal, bool vertex) {
-    const BindlessInfo r = hitagi::load_bindless<BindlessInfo>();
+Surface Evaluate<M : IMaterial>(BindlessInfo r, float2 uv, float3 normal, bool vertex) {
     SurfaceInput input;
     input.uv = uv;
     input.normal = normal;
@@ -91,10 +90,8 @@ Surface Evaluate<M : IMaterial>(float2 uv, float3 normal, bool vertex) {
     M.evaluate(input, context, surface);
     return surface;
 }
-PSInput Vertex(VSInput input) {
-    const BindlessInfo r = hitagi::load_bindless<BindlessInfo>();
-    const FrameConstant frame = r.frame_constant.load<FrameConstant>();
-    const InstanceConstant instance = r.instance_constant.load<InstanceConstant>(r.instance_index * r.instance_stride);
+PSInput Vertex(BindlessInfo r, FrameConstant frame, VSInput input, uint instance_id) {
+    const InstanceConstant instance = r.instance_constant.load<InstanceConstant>((r.instance_index + instance_id) * r.instance_stride);
     const float4 world = mul(instance.model, float4(input.position,1));
     PSInput output;
     output.position = mul(frame.proj_view, world);
@@ -103,13 +100,17 @@ PSInput Vertex(VSInput input) {
     output.uv = input.uv;
     return output;
 }
-PSInput VSMain<M : IMaterial>(VSInput input) { return Vertex(input); }
-
-PSInput VSOutline<M : IMaterial>(VSInput input) {
-    PSInput output = Vertex(input);
+PSInput VSMain<M : IMaterial>(VSInput input, uint instance_id : SV_InstanceID) {
     const BindlessInfo r = hitagi::load_bindless<BindlessInfo>();
     const FrameConstant frame = r.frame_constant.load<FrameConstant>();
-    const Surface surface = Evaluate<M>(input.uv, output.normal_in_view, true);
+    return Vertex(r, frame, input, instance_id);
+}
+
+PSInput VSOutline<M : IMaterial>(VSInput input, uint instance_id : SV_InstanceID) {
+    const BindlessInfo r = hitagi::load_bindless<BindlessInfo>();
+    const FrameConstant frame = r.frame_constant.load<FrameConstant>();
+    PSInput output = Vertex(r, frame, input, instance_id);
+    const Surface surface = Evaluate<M>(r, input.uv, output.normal_in_view, true);
     // Project the normal as a direction. Normalize in pixel coordinates before
     // expanding, so aspect ratio and camera distance do not change line width.
     const float4 clip_normal = mul(frame.projection, float4(output.normal_in_view,0));
@@ -129,7 +130,7 @@ float4 PSMain<M : IMaterial>(PSInput input, bool front : SV_IsFrontFace) : SV_TA
     const BindlessInfo r = hitagi::load_bindless<BindlessInfo>();
     const FrameConstant frame = r.frame_constant.load<FrameConstant>();
     const float3 n = normalize(input.normal_in_view) * (front ? 1.0 : -1.0);
-    const Surface s = Evaluate<M>(input.uv,n,false);
+    const Surface s = Evaluate<M>(r, input.uv, n, false);
     const float3 l = normalize(frame.light_direction.xyz);
     const float3 v = normalize(-input.pos_in_view + float3(0,0,1e-6));
     const float ndl = dot(n,l);
@@ -146,7 +147,8 @@ float4 PSMain<M : IMaterial>(PSInput input, bool front : SV_IsFrontFace) : SV_TA
     return float4(saturate(color),alpha);
 }
 float4 PSOutline<M : IMaterial>(PSInput input) : SV_TARGET {
-    const Surface s = Evaluate<M>(input.uv,normalize(input.normal_in_view),false);
+    const BindlessInfo r = hitagi::load_bindless<BindlessInfo>();
+    const Surface s = Evaluate<M>(r, input.uv, normalize(input.normal_in_view), false);
     const float alpha = saturate(s.base_color.a*s.opacity);
     if (s.outline_width <= 0 || (s.alpha_cutout != 0 && alpha < s.alpha_cutoff)) discard;
     return float4(s.outline_color.rgb,1.0);

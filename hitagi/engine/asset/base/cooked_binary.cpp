@@ -21,6 +21,7 @@ import :light;
 import :scene;
 import :transform;
 import :animation;
+import :motion;
 import :skin;
 
 using namespace hitagi::math;
@@ -297,7 +298,28 @@ auto MeshFromRecord(const CookedReader& reader, const MeshRecord& record, std::s
             throw std::runtime_error("Invalid submesh material reference");
         sub_meshes.push_back({.index_count = sub_mesh.index_count, .index_offset = sub_mesh.index_offset, .vertex_offset = sub_mesh.vertex_offset, .material = sub_mesh.material_index == kCookedInvalidIndex ? nullptr : materials[sub_mesh.material_index]});
     }
-    return std::make_shared<Mesh>(std::move(vertices), std::move(indices), std::move(sub_meshes), name);
+    std::shared_ptr<BlendShapes> blend_shapes;
+    if (record.blend_shape_names.count > 0) {
+        std::pmr::vector<std::pmr::string> target_names;
+        target_names.reserve(static_cast<std::size_t>(record.blend_shape_names.count));
+        for (const auto name_ref : reader.ReadArray<StringRef>(record.blend_shape_names)) {
+            target_names.emplace_back(reader.GetString(name_ref));
+        }
+        const auto ranges_bytes = reader.GetBlob(record.blend_shape_ranges);
+        if (ranges_bytes.size() != record.vertex_count * sizeof(BlendShapeVertexRange))
+            throw std::runtime_error("Cooked BlendShape ranges byte size mismatch");
+        std::pmr::vector<BlendShapeVertexRange> ranges(static_cast<std::size_t>(record.vertex_count));
+        std::memcpy(ranges.data(), ranges_bytes.data(), ranges_bytes.size());
+
+        const auto deltas_bytes = reader.GetBlob(record.blend_shape_deltas);
+        if (deltas_bytes.size() % sizeof(BlendShapeDelta) != 0)
+            throw std::runtime_error("Cooked BlendShape deltas byte size mismatch");
+        std::pmr::vector<BlendShapeDelta> deltas(deltas_bytes.size() / sizeof(BlendShapeDelta));
+        if (!deltas.empty()) std::memcpy(deltas.data(), deltas_bytes.data(), deltas_bytes.size());
+
+        blend_shapes = BlendShapes::FromCooked(record.vertex_count, std::move(target_names), std::move(ranges), std::move(deltas), name);
+    }
+    return std::make_shared<Mesh>(std::move(vertices), std::move(indices), std::move(sub_meshes), name, std::move(blend_shapes));
 }
 
 auto CameraParametersFromRecord(const CameraRecord& record) -> CameraComponent {
@@ -389,6 +411,26 @@ auto ClipFromRecord(const CookedReader& reader, const AnimationClipRecord& recor
     return std::make_shared<AnimationClip>(record.duration, std::move(tracks), reader.GetString(record.name));
 }
 
+auto ParseCookedMotion(std::span<const std::byte> data) -> std::shared_ptr<MotionDefinition> {
+    const CookedReader                                     reader(data, CookedAssetType::Motion);
+    const auto                                             root = reader.Read<MotionRecord>(reader.GetHeader().root_offset);
+    std::pmr::vector<std::shared_ptr<const AnimationClip>> clips;
+    for (const auto record : reader.ReadArray<AnimationClipRecord>(root.clips)) clips.push_back(ClipFromRecord(reader, record));
+    std::pmr::vector<MotionState> states;
+    for (const auto record : reader.ReadArray<MotionStateRecord>(root.states)) {
+        if (record.clip >= clips.size() || record.looping > 1 || record.reserved) throw std::runtime_error("Invalid cooked motion state");
+        MotionState state{.name = std::pmr::string(reader.GetString(record.name)), .clip = clips[record.clip], .looping = record.looping != 0, .next = std::pmr::string(reader.GetString(record.next)), .blend = record.blend};
+        if (record.root_target != kCookedInvalidIndex) state.root_target = record.root_target;
+        for (const auto e : reader.ReadArray<MotionEventRecord>(record.events))
+            state.events.push_back({.name = std::pmr::string(reader.GetString(e.name)), .time = e.time, .duration = e.duration});
+        states.push_back(std::move(state));
+    }
+    std::pmr::vector<MotionTransition> edges;
+    for (const auto e : reader.ReadArray<MotionTransitionRecord>(root.transitions))
+        edges.push_back({.from = std::pmr::string(reader.GetString(e.from)), .to = std::pmr::string(reader.GetString(e.to)), .blend = e.blend});
+    return std::make_shared<MotionDefinition>(std::move(states), std::move(edges), reader.GetString(root.initial), reader.GetString(root.name));
+}
+
 auto ParseCookedScene(std::span<const std::byte> data, const std::filesystem::path& asset_root_path, core::JobSystem& job_system, const CookedTextureResolver& texture_resolver) -> std::shared_ptr<Scene> {
     const CookedReader reader(data, CookedAssetType::Scene);
     const auto         root  = reader.Read<SceneRecord>(reader.GetHeader().root_offset);
@@ -432,7 +474,21 @@ auto ParseCookedScene(std::span<const std::byte> data, const std::filesystem::pa
                 for (unsigned column = 0; column < 4; ++column)
                     matrices[i][row][column] = packed.values[row * 4 + column];
         }
-        skins.emplace_back(std::make_shared<Skin>(std::move(matrices), reader.GetString(record.name)));
+        auto candidate = std::make_shared<Skin>(std::move(matrices), reader.GetString(record.name));
+        // Deduplicate identical skins at load time so shared-skeleton submeshes compare Skin by pointer.
+        std::shared_ptr<Skin> matched;
+        const auto            cand_hash = candidate->GetInverseBindHash();
+        const auto            cand_ibm  = candidate->GetInverseBindMatrices();
+        for (const auto& existing : skins) {
+            if (existing->GetInverseBindHash() != cand_hash) continue;
+            const auto exist_ibm = existing->GetInverseBindMatrices();
+            if (exist_ibm.size() == cand_ibm.size() &&
+                std::memcmp(exist_ibm.data(), cand_ibm.data(), cand_ibm.size() * sizeof(mat4f)) == 0) {
+                matched = existing;
+                break;
+            }
+        }
+        skins.emplace_back(matched ? std::move(matched) : std::move(candidate));
     }
     const auto               clips = reader.ReadArray<AnimationClipRecord>(root.clips) |
                                      std::views::transform([&](const auto& record) { return ClipFromRecord(reader, record); }) |

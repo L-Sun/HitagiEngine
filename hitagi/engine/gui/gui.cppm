@@ -1,4 +1,10 @@
 export module gui;
-export import :draw_data;
-export import :context;
-export import :gpu_draw;
+export import :primitive;
+export import :ui_types;
+export import :glyph_atlas;
+export import :freetype_font;
+export import :layout;
+export import :motion;
+export import :text_edit;
+export import :ui_context;
+export import :gpu_renderer;

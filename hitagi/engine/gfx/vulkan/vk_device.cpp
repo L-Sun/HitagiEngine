@@ -32,6 +32,7 @@ public:
     inline auto& GetPhysicalDevice() const noexcept { return *m_PhysicalDevice; }
     inline auto& GetDevice() const noexcept { return *m_Device; }
     bool         UsesDescriptorHeap() const noexcept { return m_UsesDescriptorHeap; }
+    bool         UsesHostImageCopy() const noexcept { return m_UsesHostImageCopy; }
     inline auto  GetQueueFamilyIndex() const noexcept { return m_QueueFamilyIndex; }
     auto GetNativeQueues() const noexcept -> std::span<const std::shared_ptr<VulkanNativeQueue>> { return m_NativeQueues; }
     auto GetNativeQueue(CommandType type) const -> std::shared_ptr<VulkanNativeQueue> {
@@ -70,6 +71,7 @@ private:
     std::pmr::vector<std::shared_ptr<VulkanNativeQueue>> m_NativeQueues;
 
     bool          m_UsesDescriptorHeap = false;
+    bool          m_UsesHostImageCopy  = false;
     VmaAllocator  m_VmaAllocator;
     std::uint32_t m_QueueFamilyIndex;
 };
@@ -164,9 +166,15 @@ VulkanDevice::VulkanDevice(std::string_view name)
         const auto queue_create_info = get_queue_create_info(*m_PhysicalDevice).value();
 
         m_UsesDescriptorHeap = supports_descriptor_heap(*m_PhysicalDevice);
+        m_UsesHostImageCopy  = supports_host_image_copy(*m_PhysicalDevice);
+        const bool uses_untyped = supports_untyped_pointers(*m_PhysicalDevice);
         std::pmr::vector<const char*> device_extensions(required_device_extensions.begin(), required_device_extensions.end());
         if (m_UsesDescriptorHeap) device_extensions.push_back(vk::EXTDescriptorHeapExtensionName);
-        m_Logger->info("Vulkan bindless: {}", m_UsesDescriptorHeap ? "descriptor heap" : "descriptor indexing");
+        if (m_UsesHostImageCopy) device_extensions.push_back(vk::EXTHostImageCopyExtensionName);
+        if (uses_untyped) device_extensions.push_back(vk::KHRShaderUntypedPointersExtensionName);
+        m_Logger->info("Vulkan bindless: {}, host_image_copy: {}",
+                       m_UsesDescriptorHeap ? "descriptor heap" : "descriptor indexing",
+                       m_UsesHostImageCopy ? "yes" : "staging");
         vk::StructureChain device_create_info = {
             vk::DeviceCreateInfo{
                 .queueCreateInfoCount    = 1,
@@ -203,6 +211,7 @@ VulkanDevice::VulkanDevice(std::string_view name)
         };
 
         if (!m_UsesDescriptorHeap) device_create_info.unlink<vk::PhysicalDeviceDescriptorHeapFeaturesEXT>();
+        if (!m_UsesHostImageCopy) device_create_info.unlink<vk::PhysicalDeviceHostImageCopyFeaturesEXT>();
         m_Device = std::make_unique<vk::raii::Device>(m_PhysicalDevice->createDevice(device_create_info.get(), GetCustomAllocator()));
 
         m_QueueFamilyIndex = queue_create_info.queueFamilyIndex;
@@ -213,11 +222,16 @@ VulkanDevice::VulkanDevice(std::string_view name)
 
     m_Logger->trace("Create VMA Allocator...");
     {
+        const VmaVulkanFunctions vulkan_functions{
+            .vkGetInstanceProcAddr = m_Context.getDispatcher()->vkGetInstanceProcAddr,
+            .vkGetDeviceProcAddr   = m_Instance->getDispatcher()->vkGetDeviceProcAddr,
+        };
         const VmaAllocatorCreateInfo allocator_info = {
             .flags                = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
             .physicalDevice       = **m_PhysicalDevice,
             .device               = **m_Device,
             .pAllocationCallbacks = &static_cast<VkAllocationCallbacks&>(m_CustomAllocator),
+            .pVulkanFunctions     = &vulkan_functions,
             .instance             = **m_Instance,
             .vulkanApiVersion     = m_Context.enumerateInstanceVersion(),
         };

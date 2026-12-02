@@ -25,6 +25,7 @@ struct GPUBufferEdge {
     gfx::GPUBufferViewDesc              view_desc;
     bool                                create_view = true;
     std::shared_ptr<gfx::GPUBufferView> view;
+    std::size_t                         next_same_node = std::numeric_limits<std::size_t>::max();
 };
 
 struct TextureEdge {
@@ -36,6 +37,7 @@ struct TextureEdge {
     gfx::TextureViewDesc              view_desc;
     bool                              create_view = true;
     std::shared_ptr<gfx::TextureView> view;
+    std::size_t                       next_same_node = std::numeric_limits<std::size_t>::max();
 };
 
 }  // namespace hitagi::rg

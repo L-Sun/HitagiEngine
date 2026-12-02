@@ -75,7 +75,7 @@ public:
 
     void Step(std::string_view action, const std::function<void()>& apply = {}) {
         // No event pumping, sleeps, retries or elapsed-time-driven UI advancement.
-        // The tape is the only source of input; the actual PocketJS/GPU path runs.
+        // The tape is the only source of input; the actual native C++ GUI/GPU path runs.
         if (apply) apply();
         m_App->GetInputState().AdvanceFrame();
         m_Host.TickFrame();

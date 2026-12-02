@@ -19,6 +19,8 @@ struct VulkanBindlessUtils final : public BindlessUtils {
 
     auto CreateBindlessHandle(const Sampler& sampler) -> BindlessHandle;
     void DiscardBindlessHandle(BindlessHandle handle) final;
+    void BeginDescriptorUpdates() final;
+    void EndDescriptorUpdates() final;
 
     void Bind(const vk::raii::CommandBuffer& command_buffer, vk::PipelineBindPoint bind_point) const;
     void PushMetaInfo(const vk::raii::CommandBuffer& command_buffer, const BindlessMetaInfo& info) const;

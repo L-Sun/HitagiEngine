@@ -1,3 +1,5 @@
+module;
+#include <cstddef>
 export module render:deferred_lighting;
 import std;
 import utils;
@@ -13,6 +15,7 @@ export namespace hitagi::render::deferred::passes {
 
 class DeferredLighting {
 public:
+    static void ValidateShaderLayout(const gfx::ShaderProgram& program);
     DeferredLighting(gfx::Device& device, gfx::BindlessUtils& bindings, const gfx::ShaderCompiler& compiler, ShaderSource shader);
 
     struct BindlessInfo {
@@ -52,8 +55,58 @@ private:
 
 namespace hitagi::render::deferred {
 
+void passes::DeferredLighting::ValidateShaderLayout(const gfx::ShaderProgram& program) {
+    {
+        const std::array fields{
+            gfx::MakeShaderField<decltype(FrameConstant::camera_pos)>("camera_pos", offsetof(FrameConstant, camera_pos)),
+            gfx::MakeShaderField<decltype(FrameConstant::view)>("view", offsetof(FrameConstant, view)),
+            gfx::MakeShaderField<decltype(FrameConstant::projection)>("projection", offsetof(FrameConstant, projection)),
+            gfx::MakeShaderField<decltype(FrameConstant::proj_view)>("proj_view", offsetof(FrameConstant, proj_view)),
+            gfx::MakeShaderField<decltype(FrameConstant::inv_view)>("inv_view", offsetof(FrameConstant, inv_view)),
+            gfx::MakeShaderField<decltype(FrameConstant::inv_projection)>("inv_projection", offsetof(FrameConstant, inv_projection)),
+            gfx::MakeShaderField<decltype(FrameConstant::inv_proj_view)>("inv_proj_view", offsetof(FrameConstant, inv_proj_view)),
+            gfx::MakeShaderField<decltype(FrameConstant::light_position)>("light_position", offsetof(FrameConstant, light_position)),
+            gfx::MakeShaderField<decltype(FrameConstant::light_pos_in_view)>("light_pos_in_view", offsetof(FrameConstant, light_pos_in_view)),
+            gfx::MakeShaderField<decltype(FrameConstant::light_color)>("light_color", offsetof(FrameConstant, light_color)),
+            gfx::MakeShaderField<decltype(FrameConstant::light_intensity)>("light_intensity", offsetof(FrameConstant, light_intensity)),
+            gfx::MakeShaderField<decltype(FrameConstant::light_count)>("light_count", offsetof(FrameConstant, light_count)),
+            gfx::MakeShaderField<decltype(FrameConstant::ambient_intensity)>("ambient_intensity", offsetof(FrameConstant, ambient_intensity)),
+            gfx::MakeShaderField<decltype(FrameConstant::exposure)>("exposure", offsetof(FrameConstant, exposure)),
+            gfx::MakeShaderField<decltype(FrameConstant::ssao_strength)>("ssao_strength", offsetof(FrameConstant, ssao_strength)),
+            gfx::MakeShaderField<decltype(FrameConstant::viewport)>("viewport", offsetof(FrameConstant, viewport)),
+        };
+        program.ReflectStorageStruct("FrameHeader").Validate(fields, offsetof(FrameConstant, lights));
+    }
+    {
+        const std::array fields{
+            gfx::MakeShaderField<decltype(DeferredLight::position_in_view)>("position_in_view", offsetof(DeferredLight, position_in_view)),
+            gfx::MakeShaderField<decltype(DeferredLight::color_intensity)>("color_intensity", offsetof(DeferredLight, color_intensity)),
+        };
+        program.ReflectStorageStruct("DeferredLight").Validate(fields, sizeof(DeferredLight));
+    }
+    {
+        const std::array fields{
+            gfx::MakeShaderField<decltype(BindlessInfo::frame_constant)>("frame_constant", offsetof(BindlessInfo, frame_constant)),
+            gfx::MakeShaderField<decltype(BindlessInfo::gbuffer_albedo)>("gbuffer_albedo", offsetof(BindlessInfo, gbuffer_albedo)),
+            gfx::MakeShaderField<decltype(BindlessInfo::gbuffer_normal)>("gbuffer_normal", offsetof(BindlessInfo, gbuffer_normal)),
+            gfx::MakeShaderField<decltype(BindlessInfo::gbuffer_material)>("gbuffer_material", offsetof(BindlessInfo, gbuffer_material)),
+            gfx::MakeShaderField<decltype(BindlessInfo::gbuffer_emissive)>("gbuffer_emissive", offsetof(BindlessInfo, gbuffer_emissive)),
+            gfx::MakeShaderField<decltype(BindlessInfo::sampler)>("sampler", offsetof(BindlessInfo, sampler)),
+        };
+        program.ReflectStorageStruct("BindlessInfo").Validate(fields, sizeof(BindlessInfo));
+    }
+    const auto light_stride = program.ReflectStorageStruct("DeferredLight").stride;
+    if (sizeof(FrameConstant) != offsetof(FrameConstant, lights) + MaxDeferredLights * light_stride)
+        throw std::invalid_argument("Shader FrameConstant lights array: CPU size differs from header + light count * reflected stride");
+}
+
 passes::DeferredLighting::DeferredLighting(gfx::Device& device, gfx::BindlessUtils& bindings, const gfx::ShaderCompiler& compiler, ShaderSource shader)
-    : m_Device(device), m_Bindings(bindings), m_ShaderCompiler(compiler), m_Shader(std::move(shader)) {}
+    : m_Device(device), m_Bindings(bindings), m_ShaderCompiler(compiler), m_Shader(std::move(shader)) {
+    if (m_Device.device_type == gfx::Device::Type::Mock) return;
+    const auto target = m_Device.device_type == gfx::Device::Type::DX12 ? gfx::ShaderTarget::DXIL : m_Device.device_type == gfx::Device::Type::Metal ? gfx::ShaderTarget::Metal
+                                                                                                                                                     : gfx::ShaderTarget::SPIRV;
+    ValidateShaderLayout(*m_ShaderCompiler.LoadProgram({.modules = {{.source_code = m_Shader.code, .path = m_Shader.path}}}, target));
+}
 
 void passes::DeferredLighting::EnsureResources(gfx::Format target_format) {
     if (m_Pipeline != nullptr && m_TargetFormat == target_format) return;

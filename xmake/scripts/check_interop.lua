@@ -35,7 +35,8 @@ function main()
             for _, file in ipairs(os.files(root .. "/**." .. extension)) do
                 local normalized = file:gsub("\\", "/")
                 local thin_header = normalized:find("^hitagi/interop/") and normalized:match("_macros%.hpp$")
-                local boundary = normalized:find("^hitagi/interop/") and not normalized:find("^hitagi/interop/test/") and not thin_header
+                local plugin_boundary = normalized:find("^examples/.+/interop/") and not normalized:find("/test/") and normalized:match("%.cppm$")
+                local boundary = (normalized:find("^hitagi/interop/") and not normalized:find("^hitagi/interop/test/") and not thin_header) or plugin_boundary
                 if boundary then
                     bridges = bridges + 1
                 else

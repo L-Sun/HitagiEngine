@@ -58,10 +58,10 @@ float3 SRGBToLinear(float3 color) {
     return pow(saturate(color), 2.2f);
 }
 
-PSInput VSMain(VSInput input) {
+PSInput VSMain(VSInput input, uint instance_id : SV_InstanceID) {
     BindlessInfo     resource          = hitagi::load_bindless<BindlessInfo>();
     FrameConstant    frame_constant    = resource.frame_constant.load<FrameConstant>();
-    InstanceConstant instance_constant = resource.instance_constant.load<InstanceConstant>(resource.instance_index * resource.instance_stride);
+    InstanceConstant instance_constant = resource.instance_constant.load<InstanceConstant>((resource.instance_index + instance_id) * resource.instance_stride);
 
     const float4 world_pos = mul(instance_constant.model, float4(input.position, 1.0f));
 

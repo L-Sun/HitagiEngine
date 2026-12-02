@@ -2,6 +2,7 @@ module;
 #include <Jolt/Jolt.h>
 #include <Jolt/RegisterTypes.h>
 #include <Jolt/Core/Factory.h>
+#include <Jolt/Core/JobSystemSingleThreaded.h>
 #include <Jolt/Core/JobSystemWithBarrier.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
@@ -54,6 +55,8 @@ using ::JPH::ColorArg;
 using ::JPH::EActivation;
 using ::JPH::EMotionType;
 using ::JPH::Factory;
+using ::JPH::JobSystem;
+using ::JPH::JobSystemSingleThreaded;
 using ::JPH::JobSystemWithBarrier;
 using ::JPH::ObjectLayer;
 using ::JPH::ObjectLayerPairFilter;

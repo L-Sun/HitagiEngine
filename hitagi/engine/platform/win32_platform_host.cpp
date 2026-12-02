@@ -23,6 +23,7 @@ namespace hitagi::platform {
 class Win32PlatformHost : public PlatformHost {
 public:
     Win32PlatformHost(PlatformConfig config);
+    ~Win32PlatformHost() final;
 
     void PollEvents() final;
 
@@ -31,6 +32,9 @@ public:
     void SetWindowTitle(std::string_view name) final;
     void SetCursor(Cursor cursor) final;
     void SetMousePosition(const math::vec2u& position) final;
+    void SetRelativeMouseMode(bool enabled) final;
+    bool IsRelativeMouseMode() const final { return m_RelativeActive; }
+    bool HasInputFocus() const final { return m_Window && GetFocus() == m_Window && GetForegroundWindow() == m_Window; }
     void ResizeWindow(std::uint32_t width, std::uint32_t height) final;
 
     auto        GetWindow() const -> utils::Window final;
@@ -53,15 +57,21 @@ private:
 
     void UpdateRect();
     void MapCursor();
+    void UpdateRelativeMouseMode();
 
-    bool                  m_LockCursor  = false;
-    bool                  m_SizeChanged = false;
-    bool                  m_Minimized   = false;
-    bool                  m_Quit        = false;
-    bool                  m_InSizeMove  = false;
-    bool                  m_Composing   = false;
-    std::array<bool, 256> m_ImeKeys{};
-    char16_t              m_HighSurrogate = 0;
+    bool                       m_RelativeRequested = false;
+    bool                       m_RelativeActive    = false;
+    bool                       m_FocusLost         = false;
+    Cursor                     m_Cursor            = Cursor::Arrow;
+    std::optional<math::vec2f> m_AbsoluteRawPosition;
+    HANDLE                     m_AbsoluteRawDevice = nullptr;
+    bool                       m_SizeChanged       = false;
+    bool                       m_Minimized         = false;
+    bool                       m_Quit              = false;
+    bool                       m_InSizeMove        = false;
+    bool                       m_Composing         = false;
+    std::array<bool, 256>      m_ImeKeys{};
+    char16_t                   m_HighSurrogate = 0;
 
     Rect m_Rect;
 
@@ -70,6 +80,15 @@ private:
 
 Win32PlatformHost::Win32PlatformHost(PlatformConfig config) : PlatformHost(std::move(config)) {
     InitializeWindows();
+}
+
+Win32PlatformHost::~Win32PlatformHost() {
+    SetRelativeMouseMode(false);
+    if (IsWindow(m_Window)) {
+        // No callback may access this object after its lifetime ends.
+        SetWindowLongPtrW(m_Window, GWLP_USERDATA, 0);
+        DestroyWindow(m_Window);
+    }
 }
 
 void Win32PlatformHost::PollEvents() {
@@ -86,6 +105,7 @@ void Win32PlatformHost::PollEvents() {
         // send the message to the WindowProc function
         DispatchMessageW(&msg);
     }
+    UpdateRelativeMouseMode();
     PlatformHost::PollEvents();
 }
 
@@ -142,6 +162,10 @@ void Win32PlatformHost::InitializeWindows() {
         m_Logger->error("Create window failed.");
         return;
     }
+    // Windows associates an IME context with new windows by default. Gameplay
+    // starts without a text session, so detach it before the window gets focus.
+    if (!ImmAssociateContextEx(m_Window, nullptr, 0))
+        m_Logger->warn("Could not disable IME for the non-text window.");
     ShowWindow(m_Window, m_Config.headless ? SW_HIDE : (m_Config.maximized ? SW_MAXIMIZE : SW_SHOW));
 
     UpdateRect();
@@ -159,6 +183,11 @@ void Win32PlatformHost::SetTextInputSession(std::uint64_t session) {
     }
     m_HighSurrogate = 0;
     PlatformHost::SetTextInputSession(session);
+    // Canceling composition alone leaves the IME intercepting future keys.
+    // Associate only this window, preserving the user's input language/mode.
+    // Publish the session first: association can synchronously send IME messages.
+    if (!ImmAssociateContextEx(m_Window, nullptr, session ? IACE_DEFAULT : 0))
+        m_Logger->warn("Could not update IME association for text session {}.", session);
 }
 
 void Win32PlatformHost::SetInputScreenPosition(const math::vec2u& position) {
@@ -183,10 +212,16 @@ void Win32PlatformHost::SetWindowTitle(std::string_view title) {
 }
 
 void Win32PlatformHost::SetCursor(Cursor cursor) {
+    m_Cursor = cursor;
+    if (m_RelativeActive) {
+        ::SetCursor(nullptr);
+        return;
+    }
     LPTSTR win32_cursor = IDC_ARROW;
     switch (cursor) {
         case Cursor::None:
             win32_cursor = nullptr;
+            break;
         case Cursor::Arrow:
             win32_cursor = IDC_ARROW;
             break;
@@ -224,6 +259,33 @@ void Win32PlatformHost::SetCursor(Cursor cursor) {
 
 void Win32PlatformHost::SetMousePosition(const math::vec2u& position) {
     ::SetCursorPos(position.x, position.y);
+}
+
+void Win32PlatformHost::SetRelativeMouseMode(bool enabled) {
+    if (m_RelativeRequested != enabled) m_Input->ClearRelativeMouseDelta();
+    m_RelativeRequested = enabled;
+    UpdateRelativeMouseMode();
+}
+
+void Win32PlatformHost::UpdateRelativeMouseMode() {
+    const bool active = m_RelativeRequested && HasInputFocus() && !m_FocusLost && !m_InSizeMove && !m_Minimized && !m_Quit;
+    if (active == m_RelativeActive) return;
+    // Foreground-only registration keeps normal button messages for the game.
+    // Never request INPUTSINK or move the desktop cursor to synthesize deltas.
+    const RAWINPUTDEVICE device{.usUsagePage = 1, .usUsage = 2, .dwFlags = active ? 0u : RIDEV_REMOVE, .hwndTarget = active ? m_Window : nullptr};
+    if (!RegisterRawInputDevices(&device, 1, sizeof(device))) {
+        m_Logger->warn("Could not {} relative mouse input: {}", active ? "enable" : "disable", GetLastError());
+        if (active) return;
+    }
+    m_RelativeActive = active;
+    m_AbsoluteRawPosition.reset();
+    m_AbsoluteRawDevice = nullptr;
+    m_Input->ClearRelativeMouseDelta();
+    if (active)
+        MapCursor();
+    else
+        ClipCursor(nullptr);
+    SetCursor(m_Cursor);
 }
 
 void Win32PlatformHost::ResizeWindow(std::uint32_t width, std::uint32_t height) {
@@ -323,7 +385,7 @@ void Win32PlatformHost::UpdateRect() {
 }
 
 void Win32PlatformHost::MapCursor() {
-    if (m_LockCursor) {
+    if (m_RelativeActive) {
         POINT ul;
         ul.x = m_Rect.left;
         ul.y = m_Rect.top;
@@ -335,12 +397,8 @@ void Win32PlatformHost::MapCursor() {
         MapWindowPoints(m_Window, nullptr, &ul, 1);
         MapWindowPoints(m_Window, nullptr, &lr, 1);
 
-        m_Rect.left = ul.x + 1;
-        m_Rect.top  = ul.y + 1;
-
-        m_Rect.right  = lr.x - 1;
-        m_Rect.bottom = lr.y - 1;
-        ClipCursor(reinterpret_cast<RECT*>(&m_Rect));
+        const RECT screen_rect{.left = ul.x, .top = ul.y, .right = lr.x, .bottom = lr.y};
+        ClipCursor(&screen_rect);
     }
 }
 
@@ -358,13 +416,47 @@ LRESULT CALLBACK Win32PlatformHost::WindowProc(HWND h_wnd, UINT message, WPARAM 
     } else {
         p_this = reinterpret_cast<Win32PlatformHost*>(GetWindowLongPtrW(h_wnd, GWLP_USERDATA));
     }
+    if (!p_this) return DefWindowProcW(h_wnd, message, w_param, l_param);
     switch (message) {
+        case WM_SETFOCUS:
+            p_this->m_FocusLost = false;
+            p_this->UpdateRelativeMouseMode();
+            break;
+        case WM_SETCURSOR:
+            if (p_this->m_RelativeActive || interop::loword(l_param) == HTCLIENT) {
+                p_this->SetCursor(p_this->m_Cursor);
+                return 1;
+            }
+            break;
+        case WM_INPUT: {
+            RAWINPUT raw{};
+            UINT     bytes = sizeof(raw);
+            if (p_this->m_RelativeActive && p_this->HasInputFocus() &&
+                GetRawInputData(reinterpret_cast<HRAWINPUT>(l_param), RID_INPUT, &raw, &bytes, sizeof(RAWINPUTHEADER)) == sizeof(raw) &&
+                raw.header.dwType == RIM_TYPEMOUSE) {
+                math::vec2f delta{static_cast<float>(raw.data.mouse.lLastX), static_cast<float>(raw.data.mouse.lLastY)};
+                if (raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) {
+                    const bool        desktop = (raw.data.mouse.usFlags & MOUSE_VIRTUAL_DESKTOP) != 0;
+                    const math::vec2f position{delta.x * GetSystemMetrics(desktop ? SM_CXVIRTUALSCREEN : SM_CXSCREEN) / 65535.f,
+                                               delta.y * GetSystemMetrics(desktop ? SM_CYVIRTUALSCREEN : SM_CYSCREEN) / 65535.f};
+                    delta                         = p_this->m_AbsoluteRawPosition && p_this->m_AbsoluteRawDevice == raw.header.hDevice
+                                                        ? position - *p_this->m_AbsoluteRawPosition
+                                                        : math::vec2f{};
+                    p_this->m_AbsoluteRawPosition = position;
+                    p_this->m_AbsoluteRawDevice   = raw.header.hDevice;
+                }
+                p_this->m_Input->AddRelativeMouseDelta(delta);
+            }
+            // Foreground raw packets require default processing for cleanup.
+            return DefWindowProcW(h_wnd, message, w_param, l_param);
+        }
         case WM_ERASEBKGND:
             // Preserve the last presented frame until the next GPU present.
             // GDI background clearing between presents causes move/resize flashes.
             return 1;
         case WM_ENTERSIZEMOVE:
             p_this->m_InSizeMove = true;
+            p_this->UpdateRelativeMouseMode();
             p_this->m_Input->ResetInputState();
             SetTimer(h_wnd, 1, 16, nullptr);
             return 0;
@@ -372,6 +464,7 @@ LRESULT CALLBACK Win32PlatformHost::WindowProc(HWND h_wnd, UINT message, WPARAM 
             p_this->m_InSizeMove = false;
             KillTimer(h_wnd, 1);
             p_this->UpdateRect();
+            p_this->UpdateRelativeMouseMode();
             return 0;
         case WM_TIMER:
             if (p_this && p_this->m_InSizeMove && w_param == 1) {
@@ -380,22 +473,26 @@ LRESULT CALLBACK Win32PlatformHost::WindowProc(HWND h_wnd, UINT message, WPARAM 
             }
             break;
         case WM_NCHITTEST: {
+            // Relative-look can leave the invisible cursor at a client edge.
+            // Attacking there must not start the native window-resize loop.
+            if (p_this->m_RelativeActive) return HTCLIENT;
             const LRESULT hit_test = DefWindowProcW(h_wnd, message, w_param, l_param);
             if (hit_test != HTCLIENT || p_this == nullptr) return hit_test;
             return p_this->HitTestResizeBorder(l_param);
         }
         case WM_DESTROY:
+            p_this->SetRelativeMouseMode(false);
             PostQuitMessage(0);
             p_this->m_Quit        = true;
             p_this->m_SizeChanged = true;
-            ClipCursor(nullptr);
             return 0;
         case WM_KILLFOCUS:
+            p_this->m_FocusLost = true;
+            p_this->UpdateRelativeMouseMode();
             p_this->m_Input->PushTextInput({.kind = hid::TextInputEvent::Kind::Blur});
             p_this->SetTextInputSession(0);
             p_this->m_ImeKeys.fill(false);
             p_this->m_Input->ResetInputState();
-            ClipCursor(nullptr);
             ReleaseCapture();
             return 0;
         case WM_LBUTTONDOWN:
@@ -469,6 +566,8 @@ LRESULT CALLBACK Win32PlatformHost::WindowProc(HWND h_wnd, UINT message, WPARAM 
             return 0;
         }
         case WM_MOUSEMOVE:
+            // Keep absolute UI coordinates fresh even while gameplay owns input.
+            // Camera movement comes exclusively from WM_INPUT.
             p_this->m_Input->UpdatePointerState(static_cast<float>(interop::get_x_lparam(l_param)), static_cast<float>(interop::get_y_lparam(l_param)));
             return 0;
         case WM_MOUSEWHEEL:
@@ -559,6 +658,7 @@ LRESULT CALLBACK Win32PlatformHost::WindowProc(HWND h_wnd, UINT message, WPARAM 
         case WM_SIZE:
             p_this->m_Minimized = w_param == SIZE_MINIMIZED;
             p_this->UpdateRect();
+            p_this->UpdateRelativeMouseMode();
             p_this->MapCursor();
             return 0;
     }

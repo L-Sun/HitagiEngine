@@ -10,13 +10,11 @@ import asset;
 import math;
 import gfx;
 import render;
+import gui;
 
 namespace hitagi::examples {
 
 void USDViewer::RenderFrame() {
-    if (m_App.WindowsMinimized() || !m_App.GetWindowWidth() || !m_App.GetWindowHeight()) {
-        m_Gui.Compose();
-    }
     // RenderApp runs after the main World on this thread; viewer state stays alive.
     m_Rendering.SetFrame([this](rg::RenderGraph& graph, rg::TextureHandle output) {
         return BuildFrame(graph, output);
@@ -24,6 +22,7 @@ void USDViewer::RenderFrame() {
 }
 
 auto USDViewer::BuildFrame(rg::RenderGraph& graph, rg::TextureHandle output) -> rg::TextureHandle {
+    auto draw_data = m_Gui.GetDrawData();
     if (m_Scene && m_Viewport.z > 0 && m_Viewport.w > 0) {
         std::vector<render::pbr::RenderDrawItem>      pbr_items;
         std::vector<render::deferred::RenderDrawItem> deferred_items;
@@ -85,10 +84,18 @@ auto USDViewer::BuildFrame(rg::RenderGraph& graph, rg::TextureHandle output) -> 
             };
             color = m_Deferred.Build(graph, request).color;
         }
-        m_Gui.DrawTexture(color, m_Viewport);
+        // The sole graph texture slot belongs to the viewport declared this frame.
+        draw_data.texture_slots.front().rg_texture = color;
+    } else {
+        draw_data.texture_slots.clear();
+        for (auto& primitive : draw_data.primitives) {
+            if (primitive.kind != std::to_underlying(gui::UiPrimitiveKind::Image)) continue;
+            primitive.kind = std::to_underlying(gui::UiPrimitiveKind::Rect);
+            primitive.texture_index = 0;
+            primitive.fill_color = {.055f, .065f, .085f, 1};
+        }
     }
-    m_Gui.Compose();
-    m_GuiDraw.GuiPass(graph, output, m_Gui.GetDrawData(), true);
+    m_GuiDraw.UiPass(graph, output, draw_data, &m_GlyphAtlas, true);
     return graph.MoveFrom(output);
 }
 

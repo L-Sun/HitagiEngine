@@ -47,6 +47,7 @@ public:
         ComputePipeline,
         AnimationClip,
         Skin,
+        MotionDefinition,
     };
 
     Resource(Type type, std::string_view name = "") : m_Name(name), m_Type(type), m_UUID(utils::UUID::Create()) {}

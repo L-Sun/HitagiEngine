@@ -68,7 +68,8 @@ public:
     void Begin() final;
     void End() final;
     void ResourceBarrier(std::span<const GlobalBarrier>, std::span<const GPUBufferBarrier>, std::span<const TextureBarrier>) final;
-    void BeginRendering(TextureView& render_target, utils::optional_ref<TextureView> depth_stencil, bool clear_render_target, bool clear_depth_stencil) final;
+    using GraphicsCommandContext::BeginRendering;
+    void BeginRendering(utils::optional_ref<TextureView> render_target, utils::optional_ref<TextureView> depth_stencil, bool clear_render_target, bool clear_depth_stencil) final;
     void EndRendering() final;
     void SetPipeline(const RenderPipeline& pipeline) final;
     void SetViewPort(const ViewPort& view_port) final;
@@ -267,20 +268,23 @@ void MetalGraphicsCommandBuffer::ResourceBarrier(std::span<const GlobalBarrier> 
     if (m_Encoder && (!global.empty() || !buffers.empty() || !textures.empty())) EncoderBarrier(m_Encoder.get());
 }
 
-void MetalGraphicsCommandBuffer::BeginRendering(TextureView& render_target, utils::optional_ref<TextureView> depth_stencil, bool clear_render_target, bool clear_depth_stencil) {
+void MetalGraphicsCommandBuffer::BeginRendering(utils::optional_ref<TextureView> render_target, utils::optional_ref<TextureView> depth_stencil, bool clear_render_target, bool clear_depth_stencil) {
     if (m_Encoder) throw std::logic_error("Metal render pass is already active");
-    auto  pass = ns::TransferPtr(mtl4::RenderPassDescriptor::alloc()->init());
-    auto& view = dynamic_cast<MetalTextureView&>(render_target);
-    RetainResource(view.native.get());
-    auto* attachment = pass->colorAttachments()->object(0);
-    attachment->setTexture(view.native.get());
-    attachment->setLoadAction(clear_render_target ? mtl::LoadActionClear : mtl::LoadActionLoad);
-    attachment->setStoreAction(mtl::StoreActionStore);
-    auto color = math::Color(0, 0, 0, 0);
-    if (auto clear_value = render_target.GetDesc().texture->GetDesc().clear_value; clear_value && std::holds_alternative<ClearColor>(*clear_value)) {
-        color = std::get<ClearColor>(*clear_value);
+    if (!render_target && !depth_stencil) throw std::invalid_argument("BeginRendering requires at least a render target or depth-stencil view");
+    auto pass = ns::TransferPtr(mtl4::RenderPassDescriptor::alloc()->init());
+    if (render_target) {
+        auto& view = dynamic_cast<MetalTextureView&>(render_target->get());
+        RetainResource(view.native.get());
+        auto* attachment = pass->colorAttachments()->object(0);
+        attachment->setTexture(view.native.get());
+        attachment->setLoadAction(clear_render_target ? mtl::LoadActionClear : mtl::LoadActionLoad);
+        attachment->setStoreAction(mtl::StoreActionStore);
+        auto color = math::Color(0, 0, 0, 0);
+        if (auto clear_value = render_target->get().GetDesc().texture->GetDesc().clear_value; clear_value && std::holds_alternative<ClearColor>(*clear_value)) {
+            color = std::get<ClearColor>(*clear_value);
+        }
+        attachment->setClearColor(mtl::ClearColor{color.r, color.g, color.b, color.a});
     }
-    attachment->setClearColor(mtl::ClearColor{color.r, color.g, color.b, color.a});
     if (depth_stencil) {
         auto& depth_view = dynamic_cast<MetalTextureView&>(depth_stencil->get());
         RetainResource(depth_view.native.get());

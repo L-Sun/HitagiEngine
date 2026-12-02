@@ -18,7 +18,7 @@ import math;
 export namespace hitagi::asset {
 
 inline constexpr std::array<char, 4> kCookedMagic{'H', 'T', 'G', 'C'};
-inline constexpr std::uint32_t       kCookedVersion         = 8;
+inline constexpr std::uint32_t       kCookedVersion         = 10;
 inline constexpr std::uint32_t       kCookedInvalidIndex    = 0xFFFF'FFFFu;
 inline constexpr std::size_t         kCookedBlobAlignment   = 16;
 inline constexpr std::size_t         kCookedRecordAlignment = 8;
@@ -26,6 +26,7 @@ inline constexpr std::size_t         kCookedRecordAlignment = 8;
 enum struct CookedAssetType : std::uint32_t {
     Material = 1,
     Scene    = 2,
+    Motion   = 3,
 };
 
 // References into the blob section (bytes).
@@ -192,7 +193,10 @@ struct MeshRecord {
     StringRef     index_type{};  // asset::IndexType name
     std::uint64_t index_count = 0;
     BufferView    indices{};
-    ArrayRef      sub_meshes{};  // -> SubMeshRecord[]
+    ArrayRef      sub_meshes{};          // -> SubMeshRecord[]
+    ArrayRef      blend_shape_names{};   // -> StringRef[] (empty when no blend shapes)
+    BufferView    blend_shape_ranges{};  // -> BlendShapeVertexRange[vertex_count]
+    BufferView    blend_shape_deltas{};  // -> BlendShapeDelta[]
 };
 
 // --- scene records ----------------------------------------------------------
@@ -209,7 +213,7 @@ struct NodeRecord {
 struct MeshInstanceRecord {
     std::uint32_t node       = kCookedInvalidIndex;
     std::uint32_t mesh_index = kCookedInvalidIndex;
-    ArrayRef      material_overrides{};    // uint32 material indices; invalid means mesh default
+    ArrayRef      material_overrides{};  // uint32 material indices; invalid means mesh default
 };
 struct CameraRecord {
     std::uint32_t node           = kCookedInvalidIndex;
@@ -278,9 +282,29 @@ struct SkinnedMeshRecord {
     ArrayRef      joints{};  // uint32 node indices in skin palette order, NOT track order
 };
 struct SceneRecord {
-    StringRef     name{};
-    ArrayRef      materials{}, meshes{}, nodes{}, instances{}, cameras{}, lights{};
-    ArrayRef      skins{}, clips{}, players{}, targets{}, skinned_meshes{};
+    StringRef name{};
+    ArrayRef  materials{}, meshes{}, nodes{}, instances{}, cameras{}, lights{};
+    ArrayRef  skins{}, clips{}, players{}, targets{}, skinned_meshes{};
+};
+
+struct MotionEventRecord {
+    StringRef name{};
+    double    time = 0, duration = 0;
+};
+struct MotionStateRecord {
+    StringRef     name{}, next{};
+    std::uint32_t clip = kCookedInvalidIndex, root_target = kCookedInvalidIndex;
+    double        blend   = 0;
+    std::uint32_t looping = 0, reserved = 0;
+    ArrayRef      events{};
+};
+struct MotionTransitionRecord {
+    StringRef from{}, to{};
+    double    blend = 0;
+};
+struct MotionRecord {
+    StringRef name{}, initial{};
+    ArrayRef  clips{}, states{}, transitions{};
 };
 
 inline auto IsCookedBinary(std::span<const std::byte> data) noexcept -> bool {
@@ -317,7 +341,7 @@ static_assert(sizeof(PassRecord) == 352);
 static_assert(sizeof(MaterialRecord) == 40);
 static_assert(sizeof(VertexAttributeRecord) == 24);
 static_assert(sizeof(SubMeshRecord) == 32);
-static_assert(sizeof(MeshRecord) == 80);
+static_assert(sizeof(MeshRecord) == 128);
 static_assert(sizeof(MeshInstanceRecord) == 24);
 static_assert(sizeof(CameraRecord) == 20);
 static_assert(sizeof(LightRecord) == 40);
@@ -331,6 +355,12 @@ static_assert(sizeof(AnimationPlayerRecord) == 32);
 static_assert(sizeof(AnimationTargetRecord) == 12);
 static_assert(sizeof(SkinnedMeshRecord) == 24);
 static_assert(sizeof(SceneRecord) == 184);
+static_assert(sizeof(MotionEventRecord) == 24);
+static_assert(sizeof(MotionStateRecord) == 56);
+static_assert(sizeof(MotionTransitionRecord) == 24);
+static_assert(sizeof(MotionRecord) == 64);
+static_assert(CookedRecord<MotionRecord> && CookedRecord<MotionStateRecord> &&
+              CookedRecord<MotionEventRecord> && CookedRecord<MotionTransitionRecord>);
 
 static_assert(
     CookedRecord<CookedFileHeader> && CookedRecord<ParameterRecord> && CookedRecord<ShaderRecord> &&
