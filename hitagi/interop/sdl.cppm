@@ -8,16 +8,20 @@ module;
 export module interop.sdl;
 
 namespace hitagi::interop {
-inline constexpr auto sdl_window_input_focus        = SDL_WINDOW_INPUT_FOCUS;
-inline constexpr auto sdl_init_video                = SDL_INIT_VIDEO;
-inline constexpr auto sdl_window_hidden             = SDL_WINDOW_HIDDEN;
-inline constexpr auto sdl_window_high_pixel_density = SDL_WINDOW_HIGH_PIXEL_DENSITY;
-inline constexpr auto sdl_window_maximized          = SDL_WINDOW_MAXIMIZED;
-inline constexpr auto sdl_window_resizable          = SDL_WINDOW_RESIZABLE;
-inline constexpr auto sdl_window_vulkan             = SDL_WINDOW_VULKAN;
-inline constexpr auto sdl_window_metal              = SDL_WINDOW_METAL;
+inline constexpr auto sdl_window_input_focus            = SDL_WINDOW_INPUT_FOCUS;
+inline constexpr auto sdl_init_audio                    = SDL_INIT_AUDIO;
+inline constexpr auto sdl_init_video                    = SDL_INIT_VIDEO;
+inline constexpr auto sdl_audio_device_default_playback = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+inline constexpr auto sdl_window_hidden                 = SDL_WINDOW_HIDDEN;
+inline constexpr auto sdl_window_high_pixel_density     = SDL_WINDOW_HIGH_PIXEL_DENSITY;
+inline constexpr auto sdl_window_maximized              = SDL_WINDOW_MAXIMIZED;
+inline constexpr auto sdl_window_resizable              = SDL_WINDOW_RESIZABLE;
+inline constexpr auto sdl_window_vulkan                 = SDL_WINDOW_VULKAN;
+inline constexpr auto sdl_window_metal                  = SDL_WINDOW_METAL;
 }  // namespace hitagi::interop
+#undef SDL_INIT_AUDIO
 #undef SDL_INIT_VIDEO
+#undef SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK
 #undef SDL_WINDOW_HIDDEN
 #undef SDL_WINDOW_HIGH_PIXEL_DENSITY
 #undef SDL_WINDOW_MAXIMIZED
@@ -88,6 +92,25 @@ export {
     using ::SDL_Vulkan_CreateSurface;
     using ::SDL_Vulkan_GetInstanceExtensions;
     using ::SDL_WarpMouseInWindow;
+    using ::SDL_AUDIO_F32;
+    using ::SDL_AudioDeviceID;
+    using ::SDL_AudioFormat;
+    using ::SDL_AudioSpec;
+    using ::SDL_AudioStream;
+    using ::SDL_AudioStreamCallback;
+    using ::SDL_ClearAudioStream;
+    using ::SDL_DestroyAudioStream;
+    using ::SDL_FlushAudioStream;
+    using ::SDL_GetAudioStreamFormat;
+    using ::SDL_GetAudioStreamGain;
+    using ::SDL_GetAudioStreamQueued;
+    using ::SDL_InitSubSystem;
+    using ::SDL_OpenAudioDeviceStream;
+    using ::SDL_PauseAudioStreamDevice;
+    using ::SDL_PutAudioStreamData;
+    using ::SDL_QuitSubSystem;
+    using ::SDL_ResumeAudioStreamDevice;
+    using ::SDL_SetAudioStreamGain;
     using ::SDL_WasInit;
     using ::SDL_Window;
 #ifdef __APPLE__
@@ -95,7 +118,9 @@ export {
     using ::SDL_Metal_DestroyView;
     using ::SDL_Metal_GetLayer;
 #endif
-    inline constexpr auto SDL_INIT_VIDEO                = hitagi::interop::sdl_init_video;
+    inline constexpr auto SDL_INIT_AUDIO                    = hitagi::interop::sdl_init_audio;
+    inline constexpr auto SDL_INIT_VIDEO                    = hitagi::interop::sdl_init_video;
+    inline constexpr auto SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK = hitagi::interop::sdl_audio_device_default_playback;
     inline constexpr auto SDL_WINDOW_HIDDEN             = hitagi::interop::sdl_window_hidden;
     inline constexpr auto SDL_WINDOW_HIGH_PIXEL_DENSITY = hitagi::interop::sdl_window_high_pixel_density;
     inline constexpr auto SDL_WINDOW_MAXIMIZED          = hitagi::interop::sdl_window_maximized;
