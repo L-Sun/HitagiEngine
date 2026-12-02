@@ -276,6 +276,50 @@ TEST_F(UiContextTest, TextFieldImeCommitSubmitAndRoutingBlurSynchronizeSession) 
     EXPECT_FALSE(frame().focused);
 }
 
+TEST_F(UiContextTest, TextFieldPointerClickRepositionsCaretForUtf8DeletionAndInsert) {
+    std::string          value = "你好初音";
+    const gui::UiOptions field_opts{
+        .layout       = {.width = gui::Length::Px(200), .height = gui::Length::Px(32)},
+        .text         = {.font_size = 14.f},
+        .text_padding = {10.f, 6.f},
+    };
+    const auto frame = [&] {
+        Begin();
+        const auto result = ui.TextField("field", value, field_opts);
+        ui.EndFrame();
+        return result;
+    };
+    frame();
+    // MonospaceTextShaper measures each UTF-8 byte/glyph deterministically; tap right after the 1st CJK char.
+    gui::MonospaceTextShaper shaper;
+    const float              first_char_w = shaper.MeasureText("你", 14.f).x;
+    Pointer(10.f + first_char_w * 0.85f, 16.f, true);
+    ASSERT_TRUE(frame().focused);
+    Pointer(10.f + first_char_w * 0.85f, 16.f, false);
+    frame();
+    host.GetInputState().PushTextInput({.kind = hid::TextInputEvent::Kind::Key, .key = static_cast<unsigned>(Key::KEY_BACKSPACE)});
+    EXPECT_TRUE(frame().changed);
+    EXPECT_EQ(value, "好初音");
+
+    // Tap past the end to move caret to the end and append a character.
+    Pointer(180.f, 16.f, true);
+    frame();
+    Pointer(180.f, 16.f, false);
+    frame();
+    host.GetInputState().PushTextInput({.kind = hid::TextInputEvent::Kind::Commit, .text = u"!"});
+    EXPECT_TRUE(frame().changed);
+    EXPECT_EQ(value, "好初音!");
+
+    // Tap at left edge (before first char) and insert at index 0.
+    Pointer(10.f, 16.f, true);
+    frame();
+    Pointer(10.f, 16.f, false);
+    frame();
+    host.GetInputState().PushTextInput({.kind = hid::TextInputEvent::Kind::Commit, .text = u"呀"});
+    EXPECT_TRUE(frame().changed);
+    EXPECT_EQ(value, "呀好初音!");
+}
+
 TEST_F(UiContextTest, KeyboardNavigationAndHeldKeysCannotCrossRoutingBoundary) {
     ButtonFrame();
     host.GetInputState().UpdateKeyState(Key::KEY_TAB, true);

@@ -159,6 +159,8 @@ public:
         m_Click.reset();
         m_Hover.reset();
         m_TextEvents.clear();
+        m_TextPointerPressed = false;
+        m_TextPointerShift   = false;
         auto& input = m_App.GetInputState();
         if (m_Session && input.GetTextInputSession() != m_Session) Blur();
         if (m_TextEnabled) m_TextEvents = input.DrainTextInput();
@@ -169,7 +171,10 @@ public:
                                                        (input.GetFloat(hid::MouseEvent::MOVE_Y) - origin.y) / m_Scale}
                                          : math::vec2f{-1, -1};
         const bool pointer = m_PointerEnabled && !m_WaitForRelease && m_Scale > 0;
-        if (!input.GetBool(Key::MOUSE_L_BUTTON)) m_WaitForRelease = false;
+        if (!input.GetBool(Key::MOUSE_L_BUTTON)) {
+            m_WaitForRelease = false;
+            m_TextDragging   = false;
+        }
         if (pointer) {
             const Item* hit = nullptr;
             for (auto it = m_Previous.rbegin(); it != m_Previous.rend(); ++it) {
@@ -185,15 +190,24 @@ public:
                 m_Pressed = hit && hit->options.enabled ? std::optional(hit->id) : std::nullopt;
                 if (hit && hit->options.enabled) {
                     m_Focus = hit->id;
-                    if (hit->kind == Kind::Text && m_TextEnabled) FocusText(hit->id);
+                    if (hit->kind == Kind::Text && m_TextEnabled) {
+                        FocusText(hit->id);
+                        m_TextPointerPressed = true;
+                        m_TextDragging       = true;
+                        m_TextDragLastX      = m_Pointer.x;
+                        m_TextPointerShift   = input.GetBool(Key::KEY_SHIFT);
+                    }
                 } else
                     m_Focus.reset();
             }
             if (input.GetBoolReleased(Key::MOUSE_L_BUTTON)) {
                 if (hit && hit->options.enabled && m_Pressed == hit->id) m_Click = hit->id;
                 m_Pressed.reset();
-            } else if (!input.GetBool(Key::MOUSE_L_BUTTON))
+                m_TextDragging = false;
+            } else if (!input.GetBool(Key::MOUSE_L_BUTTON)) {
                 m_Pressed.reset();  // focus-loss reset is cancellation
+                m_TextDragging = false;
+            }
             const float wheel = input.GetFloatDelta(hid::MouseEvent::SCROLL_Y);
             if (wheel != 0) {
                 for (auto it = m_Previous.rbegin(); it != m_Previous.rend(); ++it) {
@@ -301,7 +315,30 @@ public:
         }
         if (m_EditOwner != item.id) {
             m_Edit.Begin(text);
-            m_EditOwner = item.id;
+            m_EditOwner   = item.id;
+            m_TextScrollX = 0.f;
+        }
+        const bool drag_moved = m_TextDragging && !m_TextPointerPressed && std::abs(m_Pointer.x - m_TextDragLastX) > 0.5f;
+        if ((m_TextPointerPressed || drag_moved) && m_Pressed == item.id) {
+            if (const auto* prev = FindPrevious(item.id)) {
+                if (m_Edit.composing) {
+                    result.changed |= m_Edit.Replace(m_Edit.preedit);
+                    m_Edit.CancelComposition();
+                    m_App.SetTextInputSession(m_Session);
+                }
+                const float text_x0   = prev->rect.x + prev->options.text_padding.x - m_TextScrollX;
+                const auto  hit_caret = HitTestTextCaret(m_Edit.text, options.text.font_size, m_Pointer.x - text_x0);
+                m_Edit.cursor         = hit_caret;
+#if defined(__ANDROID__)
+                // Touch tap & thumb drag scrub the single caret cleanly without accidental selection.
+                m_Edit.anchor = hit_caret;
+#else
+                if (m_TextPointerPressed && !m_TextPointerShift) {
+                    m_Edit.anchor = hit_caret;
+                }
+#endif
+                m_TextDragLastX = m_Pointer.x;
+            }
         }
         for (const auto& event : m_TextEvents) {
             if (event.session != m_Session) continue;
@@ -321,9 +358,17 @@ public:
             if (m_Edit.composing) {
                 const auto [first, last] = m_Edit.Selection();
                 item.label.replace(first, last - first, m_Edit.preedit);
-                item.caret = first + m_Edit.preedit_cursor;
-            } else
-                item.caret = m_Edit.cursor;
+                item.caret     = first + m_Edit.preedit_cursor;
+                item.sel_start = first;
+                item.sel_end   = first + m_Edit.preedit.size();
+                item.composing = true;
+            } else {
+                const auto [first, last] = m_Edit.Selection();
+                item.caret     = m_Edit.cursor;
+                item.sel_start = first;
+                item.sel_end   = last;
+                item.composing = false;
+            }
             item.editing = true;
         }
         result.focused = m_TextFocus == item.id;
@@ -420,8 +465,10 @@ private:
         UiTextureSlot                        texture;
         std::shared_ptr<const UiTextureData> resource;
         float                                value = 0, indent = 0;
-        std::size_t                          caret   = 0;
-        bool                                 editing = false, has_children = false, collapsed = false;
+        std::size_t                          caret     = 0;
+        std::size_t                          sel_start = 0;
+        std::size_t                          sel_end   = 0;
+        bool                                 editing = false, composing = false, has_children = false, collapsed = false;
     };
     static auto Contains(math::vec4f rect, math::vec2f point) -> bool {
         return point.x >= rect.x && point.y >= rect.y && point.x < rect.x + rect.z && point.y < rect.y + rect.w;
@@ -488,12 +535,26 @@ private:
         m_Stack.push_back(m_Items.back().node);
     }
     auto Clicked(const Item& item) const -> bool { return item.options.enabled && m_Click == item.id; }
+    auto HitTestTextCaret(std::string_view text, float font, float local_x) -> std::size_t {
+        if (text.empty() || local_x <= 0.f) return 0;
+        std::size_t pos    = 0;
+        float       prev_x = 0.f;
+        while (pos < text.size()) {
+            const std::size_t next   = TextEditState::Next(text, pos);
+            const float       next_x = m_Shaper.MeasureText(text.substr(0, next), font).x;
+            if (local_x < (prev_x + next_x) * 0.5f) return pos;
+            pos    = next;
+            prev_x = next_x;
+        }
+        return text.size();
+    }
     void FocusText(UiId id) {
         if (m_TextFocus == id) return;
         Blur();
         m_TextFocus = id;
         m_EditOwner.reset();
-        m_Session = ++m_NextSession;
+        m_TextScrollX = 0.f;
+        m_Session     = ++m_NextSession;
         m_App.SetTextInputSession(m_Session);
         m_TextActiveThisFrame = true;
     }
@@ -503,7 +564,9 @@ private:
             m_TextActiveThisFrame = true;
         }
         m_TextFocus.reset();
-        m_Session = 0;
+        m_Session      = 0;
+        m_TextScrollX  = 0.f;
+        m_TextDragging = false;
         m_Edit.CancelComposition();
     }
     void Navigate(const hid::InputState& input) {
@@ -614,18 +677,44 @@ private:
         float       x    = item.rect.x + (item.kind == Kind::Label ? 0 : item.options.text_padding.x) + item.indent + (item.kind == Kind::Tree ? 16 : 0);
         if (item.options.text.align == Align::Center) x = item.rect.x + (item.rect.z - size.x) * .5f;
         if (item.options.text.align == Align::End) x = item.rect.x + item.rect.z - size.x - item.options.text_padding.x;
+        if (item.kind == Kind::Text && item.editing) {
+            const float inner_w   = std::max(1.f, item.rect.z - item.options.text_padding.x * 2.f);
+            const float caret_off = m_Shaper.MeasureText(std::string_view(item.label).substr(0, item.caret), font).x;
+            if (caret_off - m_TextScrollX > inner_w - 4.f) m_TextScrollX = caret_off - (inner_w - 4.f);
+            if (caret_off - m_TextScrollX < 0.f) m_TextScrollX = caret_off;
+            m_TextScrollX = std::clamp(m_TextScrollX, 0.f, std::max(0.f, size.x - (inner_w - 4.f)));
+            x -= m_TextScrollX;
+        }
         const float y              = item.rect.y + (item.rect.w - m_Shaper.LineHeight(font)) * .5f;
         auto        text_primitive = primitive;
         text_primitive.clip_rect   = {std::max(primitive.clip_rect.x, primitive.bounds.x), std::max(primitive.clip_rect.y, primitive.bounds.y),
                                       std::min(primitive.clip_rect.z, primitive.bounds.x + primitive.bounds.z), std::min(primitive.clip_rect.w, primitive.bounds.y + primitive.bounds.w)};
         if (text_primitive.clip_rect.z <= text_primitive.clip_rect.x || text_primitive.clip_rect.w <= text_primitive.clip_rect.y) return;
+        if (item.editing && !item.composing && item.sel_end > item.sel_start) {
+            const float s0 = x + m_Shaper.MeasureText(std::string_view(item.label).substr(0, item.sel_start), font).x;
+            const float s1 = x + m_Shaper.MeasureText(std::string_view(item.label).substr(0, item.sel_end), font).x;
+            if (s1 > s0) {
+                auto sel      = Primitive(item, {s0, y, s1 - s0, m_Shaper.LineHeight(font)}, {.bg = {0.133f, 0.827f, 0.773f, 0.28f}});
+                sel.clip_rect = text_primitive.clip_rect;
+                m_DrawData.primitives.push_back(sel);
+            }
+        }
         const auto position = DisplayRect({x, y, 0, 0});
         auto       color    = item.options.text.color;
         color.a *= std::clamp(item.options.box.opacity, 0.f, 1.f) * (item.options.enabled ? 1.f : .45f);
         m_Shaper.EmitText(m_DrawData, item.label, {position.x, position.y}, font * m_Scale, color, text_primitive.clip_rect, primitive.clip_radius);
+        if (item.editing && item.composing && item.sel_end > item.sel_start) {
+            const float s0 = x + m_Shaper.MeasureText(std::string_view(item.label).substr(0, item.sel_start), font).x;
+            const float s1 = x + m_Shaper.MeasureText(std::string_view(item.label).substr(0, item.sel_end), font).x;
+            if (s1 > s0) {
+                auto underline      = Primitive(item, {s0, y + m_Shaper.LineHeight(font) - 1.f, s1 - s0, 1.5f}, {.bg = {color.r, color.g, color.b, 0.65f}});
+                underline.clip_rect = text_primitive.clip_rect;
+                m_DrawData.primitives.push_back(underline);
+            }
+        }
         if (item.editing) {
             const float caret_x = x + m_Shaper.MeasureText(std::string_view(item.label).substr(0, item.caret), font).x;
-            auto        caret   = Primitive(item, {caret_x, y, 1, m_Shaper.LineHeight(font)}, {.bg = color});
+            auto        caret   = Primitive(item, {caret_x, y, 1.5f, m_Shaper.LineHeight(font)}, {.bg = color});
             caret.clip_rect     = text_primitive.clip_rect;
             m_DrawData.primitives.push_back(caret);
             const auto caret_position = DisplayRect({caret_x, y + m_Shaper.LineHeight(font), 0, 0});
@@ -652,11 +741,12 @@ private:
     std::optional<UiId>                      m_Pressed, m_Click, m_Hover, m_Focus, m_TextFocus, m_EditOwner;
     std::array<bool, navigation_keys.size()> m_BlockedKeys{};
     math::vec2f                              m_Viewport{}, m_Pointer{};
-    float                                    m_Dt = 0, m_Scale = 1;
+    float                                    m_Dt = 0, m_Scale = 1, m_TextScrollX = 0, m_TextDragLastX = 0;
     std::uint64_t                            m_Session = 0, m_NextSession = 0;
     bool                                     m_InFrame = false, m_PointerEnabled = true, m_KeyboardEnabled = true, m_TextEnabled = true;
     bool                                     m_WaitForRelease = false, m_ConsumedPointer = false, m_ConsumedWheel = false;
     bool                                     m_TextActiveThisFrame = false, m_RoutingBlur = false, m_NavLeft = false, m_NavRight = false;
+    bool                                     m_TextPointerPressed = false, m_TextDragging = false, m_TextPointerShift = false;
 };
 
 }  // namespace hitagi::gui

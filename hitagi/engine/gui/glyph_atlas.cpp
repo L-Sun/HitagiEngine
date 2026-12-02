@@ -56,6 +56,7 @@ public:
                   math::Color color, math::vec4f clip_rect = {}, math::vec4f clip_radius = {});
     auto Width() const noexcept -> std::uint32_t { return m_Width; }
     auto Height() const noexcept -> std::uint32_t { return m_Height; }
+    auto UsedHeight() const noexcept -> std::uint32_t { return std::min(m_Height, m_Y + std::max(1u, m_ShelfHeight)); }
     auto Pixels() const noexcept -> std::span<const std::byte> { return m_Pixels.Span<std::byte>(); }
     auto Version() const noexcept -> std::uint64_t { return m_Version; }
     auto Dirty() const noexcept -> bool { return m_CleanVersion != m_Version; }
