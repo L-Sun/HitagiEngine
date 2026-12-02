@@ -1,6 +1,8 @@
 export module gfx.vulkan:configs;
 import interop.vulkan;
+#if !defined(__ANDROID__)
 import interop.sdl;
+#endif
 import std;
 import utils;
 import math;
@@ -16,6 +18,8 @@ constexpr std::array required_instance_extensions = {
 #endif
 #if defined(_WIN32)
     vk::KHRWin32SurfaceExtensionName,
+#elif defined(__ANDROID__)
+    vk::KHRAndroidSurfaceExtensionName,
 #endif
 };
 
@@ -25,8 +29,6 @@ auto choose_surface_format(std::span<const vk::SurfaceFormatKHR> formats) -> vk:
 constexpr std::array required_device_extensions = {
     vk::KHRSwapchainExtensionName,
     vk::KHRDynamicRenderingExtensionName,
-    vk::KHRShaderUntypedPointersExtensionName,
-    vk::EXTHostImageCopyExtensionName,
 };
 
 constexpr auto max_storage_descriptors       = 1'0000u;
@@ -58,6 +60,7 @@ auto choose_surface_format(std::span<const vk::SurfaceFormatKHR> formats) -> vk:
 
 auto get_instance_extensions() -> std::pmr::vector<const char*> {
     std::pmr::vector<const char*> instance_extensions(required_instance_extensions.begin(), required_instance_extensions.end());
+#if !defined(__ANDROID__)
     // SDL_Vulkan_CreateSurface needs the WSI extensions of whichever video driver SDL picked at runtime.
     if (SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO) {
         std::uint32_t sdl_extension_count = 0;
@@ -67,6 +70,7 @@ auto get_instance_extensions() -> std::pmr::vector<const char*> {
             throw std::runtime_error(std::format("SDL_Vulkan_GetInstanceExtensions failed: {}", SDL_GetError()));
         }
     }
+#endif
     const auto as_string_view = [](const char* name) { return std::string_view{name}; };
     std::ranges::sort(instance_extensions, {}, as_string_view);
     const auto duplicates = std::ranges::unique(instance_extensions, {}, as_string_view);

@@ -82,7 +82,11 @@ constexpr auto MakeShaderResourceField(std::string_view name, std::size_t offset
 }
 
 inline auto GenerateShaderStruct(std::string_view name, std::span<const ShaderField> fields, std::size_t size) -> std::pmr::string {
-    std::pmr::string                          source(std::format("struct {} {{\n", name));
+    std::pmr::string source;
+    source.reserve(256);
+    source += "struct ";
+    source += name;
+    source += " {\n";
     std::size_t                               offset  = 0;
     std::size_t                               padding = 0;
     std::pmr::unordered_set<std::string_view> names;
@@ -93,15 +97,23 @@ inline auto GenerateShaderStruct(std::string_view name, std::span<const ShaderFi
             throw std::invalid_argument("Invalid CPU/shader storage layout");
         }
         while (offset < field.offset) {
-            source += std::format("    uint _hitagi_padding_{};\n", padding++);
+            source += "    uint _hitagi_padding_";
+            source += std::to_string(padding++);
+            source += ";\n";
             offset += 4;
         }
-        source += std::format("    {} {};\n", field.slang_type, field.name);
+        source += "    ";
+        source += field.slang_type;
+        source += ' ';
+        source += field.name;
+        source += ";\n";
         offset += field.size;
     }
     if (size < offset || size % 4 != 0) throw std::invalid_argument("Invalid shader storage size");
     while (offset < size) {
-        source += std::format("    uint _hitagi_padding_{};\n", padding++);
+        source += "    uint _hitagi_padding_";
+        source += std::to_string(padding++);
+        source += ";\n";
         offset += 4;
     }
     source += "};\n\n";

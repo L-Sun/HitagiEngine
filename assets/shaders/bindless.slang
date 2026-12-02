@@ -33,14 +33,14 @@ namespace hitagi {
 
     T load_bindless<T>() {
         DescriptorHandle<ByteAddressBuffer> buffer = DescriptorHandle<ByteAddressBuffer>(uint2(g_bindless_meta_info.handle.index, 0));
-        return nonuniform(buffer).Load<T>(g_bindless_meta_info.record_index * g_bindless_meta_info.record_stride);
+        return buffer.Load<T>(g_bindless_meta_info.record_index * g_bindless_meta_info.record_stride);
     }
 
     struct SimpleBuffer {
         BindlessHandle handle;
         T load<T>(uint byte_offset = 0) {
             DescriptorHandle<ByteAddressBuffer> buffer = DescriptorHandle<ByteAddressBuffer>(uint2(handle.index, 0));
-            return nonuniform(buffer).Load<T>(byte_offset);
+            return buffer.Load<T>(byte_offset);
         }
     };
 
@@ -48,11 +48,11 @@ namespace hitagi {
         BindlessHandle handle;
         T load<T>(uint byte_offset = 0) {
             DescriptorHandle<RWByteAddressBuffer> buffer = DescriptorHandle<RWByteAddressBuffer>(uint2(handle.index, 0));
-            return nonuniform(buffer).Load<T>(byte_offset);
+            return buffer.Load<T>(byte_offset);
         }
         void store<T>(T value, uint byte_offset = 0) {
             DescriptorHandle<RWByteAddressBuffer> buffer = DescriptorHandle<RWByteAddressBuffer>(uint2(handle.index, 0));
-            nonuniform(buffer).Store<T>(byte_offset, value);
+            buffer.Store<T>(byte_offset, value);
         }
     };
 
@@ -60,17 +60,25 @@ namespace hitagi {
         BindlessHandle handle;
         T load<T : ITexelElement>(uint pos) {
             DescriptorHandle<Texture1D<T>> texture = DescriptorHandle<Texture1D<T>>(uint2(handle.index, 0));
-            return nonuniform(texture)->Load(int2(pos, 0));
+            return texture->Load(int2(pos, 0));
         }
         T load<T : ITexelElement>(uint2 pos) {
             DescriptorHandle<Texture2D<T>> texture = DescriptorHandle<Texture2D<T>>(uint2(handle.index, 0));
-            return nonuniform(texture)->Load(int3(pos, 0));
+            return texture->Load(int3(pos, 0));
+        }
+        T load_nonuniform<T : ITexelElement>(uint pos) {
+            DescriptorHandle<Texture1D<T>> texture = DescriptorHandle<Texture1D<T>>(uint2(handle.index, 0));
+            return nonuniform(texture)->Load(int2(pos, 0));
         }
         T sample<T : ITexelElement>(SamplerState sampler, float2 uv) {
             DescriptorHandle<Texture2D<T>> texture = DescriptorHandle<Texture2D<T>>(uint2(handle.index, 0));
-            return nonuniform(texture)->Sample(sampler, uv);
+            return texture->Sample(sampler, uv);
         }
         T sample_level<T : ITexelElement>(SamplerState sampler, float2 uv, float mip) {
+            DescriptorHandle<Texture2D<T>> texture = DescriptorHandle<Texture2D<T>>(uint2(handle.index, 0));
+            return texture->SampleLevel(sampler, uv, mip);
+        }
+        T sample_level_nonuniform<T : ITexelElement>(SamplerState sampler, float2 uv, float mip) {
             DescriptorHandle<Texture2D<T>> texture = DescriptorHandle<Texture2D<T>>(uint2(handle.index, 0));
             return nonuniform(texture)->SampleLevel(sampler, uv, mip);
         }
@@ -79,6 +87,10 @@ namespace hitagi {
     struct Sampler {
         BindlessHandle handle;
         SamplerState load() {
+            DescriptorHandle<SamplerState> sampler = DescriptorHandle<SamplerState>(uint2(handle.index, 0));
+            return *sampler;
+        }
+        SamplerState load_nonuniform() {
             DescriptorHandle<SamplerState> sampler = DescriptorHandle<SamplerState>(uint2(handle.index, 0));
             return *nonuniform(sampler);
         }

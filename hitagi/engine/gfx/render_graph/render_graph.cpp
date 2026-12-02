@@ -305,7 +305,7 @@ auto PassNode::Resolve(GPUBufferHandle buffer) const -> gfx::GPUBuffer& {
 
     const auto buffer_node = static_cast<GPUBufferNode*>(m_RenderGraph->m_Nodes[buffer.index].get());
 
-    if (!std::ranges::any_of(m_GPUBufferEdges, [buffer_node](const auto& edge) { return edge.resource == buffer_node; })) {
+    if (!m_GPUBufferEdgeHeads.contains(buffer_node)) {
         std::string error_message = std::format("Buffer({}) is not used in pass({})", buffer.index, m_Name);
         m_RenderGraph->GetLogger()->error(error_message);
         throw std::out_of_range(error_message);
@@ -323,7 +323,7 @@ auto PassNode::Resolve(TextureHandle texture) const -> gfx::Texture& {
 
     const auto texture_node = static_cast<TextureNode*>(m_RenderGraph->m_Nodes[texture.index].get());
 
-    if (!std::ranges::any_of(m_TextureEdges, [texture_node](const auto& edge) { return edge.resource == texture_node; })) {
+    if (!m_TextureEdgeHeads.contains(texture_node)) {
         std::string error_message = std::format("Texture({}) is not used in pass({})", texture.index, m_Name);
         m_RenderGraph->GetLogger()->error(error_message);
         throw std::out_of_range(error_message);
@@ -381,28 +381,36 @@ void PassNode::PrepareResourceBarriers() {
         gfx::PipelineStage stage;
         gfx::TextureLayout layout;
     };
-    std::vector<BufferAccess>  buffers;
-    std::vector<TextureAccess> textures;
+    std::vector<BufferAccess>                         buffers;
+    std::vector<TextureAccess>                        textures;
+    std::unordered_map<gfx::GPUBuffer*, std::size_t>  buffer_indices;
+    std::unordered_map<gfx::Texture*, std::size_t>    texture_indices;
+    buffers.reserve(m_GPUBufferEdges.size());
+    textures.reserve(m_TextureEdges.size());
+    buffer_indices.reserve(m_GPUBufferEdges.size());
+    texture_indices.reserve(m_TextureEdges.size());
     for (const auto& edge : m_GPUBufferEdges) {
-        auto* resource = &edge.resource->Resolve();
-        auto  found    = std::ranges::find(buffers, resource, &BufferAccess::resource);
-        if (found == buffers.end())
+        auto*      resource         = &edge.resource->Resolve();
+        const auto [it, inserted]   = buffer_indices.emplace(resource, buffers.size());
+        if (inserted) {
             buffers.push_back({.resource = resource, .write = edge.write, .access = edge.access, .stage = edge.stage});
-        else {
-            if (found->write != edge.write) throw std::invalid_argument("Conflicting accesses to an aliased buffer");
-            found->access |= edge.access;
-            found->stage |= edge.stage;
+        } else {
+            auto& found = buffers[it->second];
+            if (found.write != edge.write) throw std::invalid_argument("Conflicting accesses to an aliased buffer");
+            found.access |= edge.access;
+            found.stage |= edge.stage;
         }
     }
     for (const auto& edge : m_TextureEdges) {
-        auto* resource = &edge.resource->Resolve();
-        auto  found    = std::ranges::find(textures, resource, &TextureAccess::resource);
-        if (found == textures.end())
+        auto*      resource         = &edge.resource->Resolve();
+        const auto [it, inserted]   = texture_indices.emplace(resource, textures.size());
+        if (inserted) {
             textures.push_back({.resource = resource, .write = edge.write, .access = edge.access, .stage = edge.stage, .layout = edge.layout});
-        else {
-            if (found->write != edge.write || found->layout != edge.layout) throw std::invalid_argument("Conflicting accesses to an aliased texture");
-            found->access |= edge.access;
-            found->stage |= edge.stage;
+        } else {
+            auto& found = textures[it->second];
+            if (found.write != edge.write || found.layout != edge.layout) throw std::invalid_argument("Conflicting accesses to an aliased texture");
+            found.access |= edge.access;
+            found.stage |= edge.stage;
         }
     }
     for (const auto& access : buffers)
@@ -457,20 +465,26 @@ void PassNode::PrepareResourceBarriers() {
 
 void PassNode::PrepareResourceViews() {
     ZoneScopedN("RenderGraph Prepare Views");
-    auto& device = m_RenderGraph->GetDevice();
+    auto& device   = m_RenderGraph->GetDevice();
+    auto& bindings = m_RenderGraph->GetBindings();
+    bindings.BeginDescriptorUpdates();
+    struct BatchGuard {
+        gfx::BindlessUtils& bindings;
+        ~BatchGuard() { bindings.EndDescriptorUpdates(); }
+    } guard{bindings};
     for (auto& edge : m_GPUBufferEdges) {
         if (!edge.create_view || edge.view) continue;
         ZoneScopedNS("RG.CreateBufferView", 0);
         auto desc   = edge.view_desc;
         desc.buffer = edge.resource->GetBuffer();
-        edge.view   = hitagi::gfx::GPUBufferView::Create(device, m_RenderGraph->GetBindings(), std::move(desc));
+        edge.view   = hitagi::gfx::GPUBufferView::Create(device, bindings, std::move(desc));
     }
     for (auto& edge : m_TextureEdges) {
         if (!edge.create_view || edge.view) continue;
         ZoneScopedNS("RG.CreateTextureView", 0);
         auto desc    = edge.view_desc;
         desc.texture = edge.resource->GetTexture();
-        edge.view    = hitagi::gfx::TextureView::Create(device, m_RenderGraph->GetBindings(), std::move(desc));
+        edge.view    = hitagi::gfx::TextureView::Create(device, bindings, std::move(desc));
     }
 }
 
@@ -561,26 +575,35 @@ auto PassBuilder::AddGPUBufferEdge(GPUBufferHandle handle, GPUBufferEdge edge) n
         return {};
     }
     {
-    ZoneScopedNS("RG.AddBufferEdge.FindExisting", 0);
-    for (std::size_t index = 0; index < pass_base->m_GPUBufferEdges.size(); ++index) {
-        auto& existing = pass_base->m_GPUBufferEdges[index];
-        if (existing.resource != node) continue;
-        if (existing.write != edge.write) {
-            Invalidate("Incompatible accesses to the same buffer in one pass");
-            return {};
+        ZoneScopedNS("RG.AddBufferEdge.FindExisting", 0);
+        if (const auto head_it = pass_base->m_GPUBufferEdgeHeads.find(node);
+            head_it != pass_base->m_GPUBufferEdgeHeads.end()) {
+            for (std::size_t index = head_it->second; index != std::numeric_limits<std::size_t>::max();) {
+                auto& existing = pass_base->m_GPUBufferEdges[index];
+                if (existing.write != edge.write) {
+                    Invalidate("Incompatible accesses to the same buffer in one pass");
+                    return {};
+                }
+                if (existing.access == edge.access && existing.create_view == edge.create_view && existing.view_desc == edge.view_desc) {
+                    existing.stage |= edge.stage;
+                    return {.owner = pass_base->m_AccessOwner, .index = index};
+                }
+                index = existing.next_same_node;
+            }
         }
-        if (existing.access == edge.access && existing.create_view == edge.create_view && existing.view_desc == edge.view_desc) {
-            existing.stage |= edge.stage;
-            return {.owner = pass_base->m_AccessOwner, .index = index};
-        }
-    }
     }
     {
-    ZoneScopedNS("RG.AddBufferEdge.Append", 0);
-    edge.resource = node;
-    const GPUBufferEdgeHandle result{.owner = pass_base->m_AccessOwner, .index = pass_base->m_GPUBufferEdges.size()};
-    pass_base->m_GPUBufferEdges.emplace_back(std::move(edge));
-    return result;
+        ZoneScopedNS("RG.AddBufferEdge.Append", 0);
+        edge.resource = node;
+        const std::size_t         new_index = pass_base->m_GPUBufferEdges.size();
+        const GPUBufferEdgeHandle result{.owner = pass_base->m_AccessOwner, .index = new_index};
+        auto [head_it, inserted] = pass_base->m_GPUBufferEdgeHeads.emplace(node, new_index);
+        if (!inserted) {
+            edge.next_same_node = head_it->second;
+            head_it->second     = new_index;
+        }
+        pass_base->m_GPUBufferEdges.emplace_back(std::move(edge));
+        return result;
     }
 }
 
@@ -612,20 +635,29 @@ auto PassBuilder::AddTextureEdge(TextureHandle handle, TextureEdge edge) noexcep
         Invalidate("texture already has a writer");
         return {};
     }
-    for (std::size_t index = 0; index < pass_base->m_TextureEdges.size(); ++index) {
-        auto& existing = pass_base->m_TextureEdges[index];
-        if (existing.resource != node) continue;
-        if (existing.write != edge.write || existing.layout != edge.layout) {
-            Invalidate("Incompatible accesses to the same texture in one pass");
-            return {};
-        }
-        if (existing.access == edge.access && existing.create_view == edge.create_view && existing.view_desc == edge.view_desc && existing.view == edge.view) {
-            existing.stage |= edge.stage;
-            return {.owner = pass_base->m_AccessOwner, .index = index};
+    if (const auto head_it = pass_base->m_TextureEdgeHeads.find(node);
+        head_it != pass_base->m_TextureEdgeHeads.end()) {
+        for (std::size_t index = head_it->second; index != std::numeric_limits<std::size_t>::max();) {
+            auto& existing = pass_base->m_TextureEdges[index];
+            if (existing.write != edge.write || existing.layout != edge.layout) {
+                Invalidate("Incompatible accesses to the same texture in one pass");
+                return {};
+            }
+            if (existing.access == edge.access && existing.create_view == edge.create_view && existing.view_desc == edge.view_desc && existing.view == edge.view) {
+                existing.stage |= edge.stage;
+                return {.owner = pass_base->m_AccessOwner, .index = index};
+            }
+            index = existing.next_same_node;
         }
     }
     edge.resource = node;
-    const TextureEdgeHandle result{.owner = pass_base->m_AccessOwner, .index = pass_base->m_TextureEdges.size()};
+    const std::size_t       new_index = pass_base->m_TextureEdges.size();
+    const TextureEdgeHandle result{.owner = pass_base->m_AccessOwner, .index = new_index};
+    auto [head_it, inserted] = pass_base->m_TextureEdgeHeads.emplace(node, new_index);
+    if (!inserted) {
+        edge.next_same_node = head_it->second;
+        head_it->second     = new_index;
+    }
     pass_base->m_TextureEdges.emplace_back(std::move(edge));
     return result;
 }
@@ -1208,17 +1240,70 @@ auto RenderGraph::Execute() -> std::uint64_t {
         m_LastLayerProfiles.clear();
         m_LastLayerProfiles.reserve(m_ExecuteLayers.size());
 
+        std::optional<gfx::CommandType>                                              pending_type;
+        std::pmr::vector<std::reference_wrapper<const gfx::CommandContext>>          pending_commands;
+        std::size_t                                                                  pending_profile_index = 0;
+        const auto flush_pending = [&]() {
+            if (!pending_type || pending_commands.empty()) return;
+            const auto submit_start = std::chrono::steady_clock::now();
+            {
+                ZoneScopedN("RenderGraph Submit Layer");
+                const auto type = *pending_type;
+                std::pmr::vector<gfx::FenceWaitInfo> wait_fences;
+                magic_enum::enum_for_each<gfx::CommandType>([&](gfx::CommandType wait_type) {
+                    if (wait_type == type) return;
+                    const auto& fence_value = m_Fences[wait_type];
+                    if (fence_value.last_value == 0) return;
+                    wait_fences.emplace_back(*fence_value.fence, fence_value.last_value);
+                });
+
+                m_Queues.Get(type).Submit(
+                    pending_commands,
+                    wait_fences,
+                    {{gfx::FenceSignalInfo{
+                        .fence = *m_Fences[type].fence,
+                        .value = m_Fences[type].last_value + 1,
+                    }}});
+                ++m_Fences[type].last_value;
+                frame.fences[type] = m_Fences[type];
+            }
+            if (pending_profile_index < m_LastLayerProfiles.size()) {
+                m_LastLayerProfiles[pending_profile_index].submit_ms +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - submit_start).count();
+            }
+            pending_commands.clear();
+            pending_type.reset();
+        };
+
         for (std::size_t layer_index = 0; layer_index < m_ExecuteLayers.size(); ++layer_index) {
             const auto& execute_layer = m_ExecuteLayers[layer_index];
             auto&       layer_profile = m_LastLayerProfiles.emplace_back();
 
             std::pmr::vector<PassNode*> layer_pass_nodes;
-            for (const auto& pass_nodes : execute_layer) {
-                layer_pass_nodes.insert(layer_pass_nodes.end(), pass_nodes.begin(), pass_nodes.end());
+            std::size_t                 active_queue_count = 0;
+            gfx::CommandType            single_queue_type  = gfx::CommandType::Graphics;
+            bool                        has_present_pass   = false;
+            magic_enum::enum_for_each<gfx::CommandType>([&](gfx::CommandType type) {
+                const auto& pass_nodes = execute_layer[type];
+                if (pass_nodes.empty()) return;
+                ++active_queue_count;
+                single_queue_type = type;
+                for (auto* pass_node : pass_nodes) {
+                    if (pass_node->GetType() == RenderGraphNode::Type::PresentPass) has_present_pass = true;
+                    layer_pass_nodes.push_back(pass_node);
+                }
+            });
+
+            if (layer_pass_nodes.empty()) continue;
+
+            // Flush any previous queue batch when switching queue types or before PresentPass
+            // (so PresentPass's swapchain image-available semaphore wait stays scoped to PresentPass).
+            if (pending_type && (active_queue_count != 1 || single_queue_type != *pending_type || has_present_pass)) {
+                flush_pending();
             }
 
             const auto record_start = std::chrono::steady_clock::now();
-            if (!layer_pass_nodes.empty()) {
+            {
                 ZoneScopedN("RenderGraph Record Layer");
                 const auto layer_name = std::format("Layer {}", layer_index);
                 ZoneText(layer_name.data(), layer_name.size());
@@ -1233,45 +1318,52 @@ auto RenderGraph::Execute() -> std::uint64_t {
             }
             layer_profile.record_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - record_start).count();
 
-            const auto submit_start = std::chrono::steady_clock::now();
-            {
-                ZoneScopedN("RenderGraph Submit Layer");
-                const auto layer_name = std::format("Layer {}", layer_index);
-                ZoneText(layer_name.data(), layer_name.size());
+            if (active_queue_count == 1 && !has_present_pass) {
+                pending_type          = single_queue_type;
+                pending_profile_index = layer_index;
+                for (auto* pass_node : execute_layer[single_queue_type]) {
+                    pending_commands.emplace_back(std::cref(*pass_node->m_CommandContext));
+                }
+            } else {
+                const auto submit_start = std::chrono::steady_clock::now();
+                {
+                    ZoneScopedN("RenderGraph Submit Layer");
+                    const auto layer_name = std::format("Layer {}", layer_index);
+                    ZoneText(layer_name.data(), layer_name.size());
 
-                // Improve more fine-grained fence
-                magic_enum::enum_for_each<gfx::CommandType>([&](gfx::CommandType type) {
-                    const auto& pass_nodes = execute_layer[type];
+                    magic_enum::enum_for_each<gfx::CommandType>([&](gfx::CommandType type) {
+                        const auto& pass_nodes = execute_layer[type];
+                        if (pass_nodes.empty()) return;
 
-                    if (pass_nodes.empty()) return;
+                        auto commands = pass_nodes  //
+                                        | std::ranges::views::transform([&](const auto& pass_node) {
+                                              return std::cref(*pass_node->m_CommandContext);
+                                          })  //
+                                        | std::ranges::to<std::pmr::vector<std::reference_wrapper<const gfx::CommandContext>>>();
 
-                    auto commands = pass_nodes  //
-                                    | std::ranges::views::transform([&](const auto& pass_node) {
-                                          return std::cref(*pass_node->m_CommandContext);
-                                      })  //
-                                    | std::ranges::to<std::pmr::vector<std::reference_wrapper<const gfx::CommandContext>>>();
+                        std::pmr::vector<gfx::FenceWaitInfo> wait_fences;
+                        magic_enum::enum_for_each<gfx::CommandType>([&](gfx::CommandType wait_type) {
+                            if (wait_type == type) return;
+                            const auto& fence_value = m_Fences[wait_type];
+                            if (fence_value.last_value == 0) return;
+                            wait_fences.emplace_back(*fence_value.fence, fence_value.last_value);
+                        });
 
-                    std::pmr::vector<gfx::FenceWaitInfo> wait_fences;
-                    magic_enum::enum_for_each<gfx::CommandType>([&](gfx::CommandType wait_type) {
-                        if (wait_type == type) return;
-                        const auto& fence_value = m_Fences[wait_type];
-                        if (fence_value.last_value == 0) return;
-                        wait_fences.emplace_back(*fence_value.fence, fence_value.last_value);
+                        m_Queues.Get(type).Submit(
+                            commands,
+                            wait_fences,
+                            {{gfx::FenceSignalInfo{
+                                .fence = *m_Fences[type].fence,
+                                .value = m_Fences[type].last_value + 1,
+                            }}});
+                        ++m_Fences[type].last_value;
+                        frame.fences[type] = m_Fences[type];
                     });
-
-                    m_Queues.Get(type).Submit(
-                        commands,
-                        wait_fences,
-                        {{gfx::FenceSignalInfo{
-                            .fence = *m_Fences[type].fence,
-                            .value = m_Fences[type].last_value + 1,
-                        }}});
-                    ++m_Fences[type].last_value;
-                    frame.fences[type] = m_Fences[type];
-                });
+                }
+                layer_profile.submit_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - submit_start).count();
             }
-            layer_profile.submit_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - submit_start).count();
         }
+        flush_pending();
 
     } catch (...) {
         // A later recorder or submission can fail after earlier layers were
@@ -1505,7 +1597,7 @@ void RenderGraph::RecycleTransientResource(RenderGraphNode* node) noexcept {
     switch (node->GetType()) {
         case RenderGraphNode::Type::GPUBuffer: {
             auto* buffer_node = static_cast<GPUBufferNode*>(node);
-            if (buffer_node->m_MoveFromNode || buffer_node->m_MoveToNode) return;
+            if (buffer_node->m_MoveFromNode) return;
             auto       resource  = std::static_pointer_cast<gfx::GPUBuffer>(resource_node->m_Resource);
             const auto byte_size = resource->GetAllocationSize();
             m_TransientPool.buffers.emplace(
@@ -1521,7 +1613,7 @@ void RenderGraph::RecycleTransientResource(RenderGraphNode* node) noexcept {
         } break;
         case RenderGraphNode::Type::Texture: {
             auto* texture_node = static_cast<TextureNode*>(node);
-            if (texture_node->m_MoveFromNode || texture_node->m_MoveToNode) return;
+            if (texture_node->m_MoveFromNode) return;
             auto       resource  = std::static_pointer_cast<gfx::Texture>(resource_node->m_Resource);
             const auto byte_size = resource->GetAllocationSize();
             m_TransientPool.textures.emplace(

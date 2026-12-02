@@ -45,9 +45,11 @@ private:
     gfx::BindlessUtils&              m_Bindings;
     const platform::PlatformHost*    m_Window;
     math::Color                      m_ClearColor;
-    std::shared_ptr<gfx::SwapChain>  m_SwapChain;
-    std::shared_ptr<gfx::Texture>    m_WindowTarget;
-    FrameBuilder                     m_WindowFrame;
+    std::shared_ptr<gfx::SwapChain>                  m_SwapChain;
+    std::array<std::shared_ptr<gfx::Texture>, 2>     m_WindowTargets;
+    std::size_t                                      m_WindowTargetIndex = 0;
+    std::shared_ptr<gfx::Texture>                    m_WindowTarget;
+    FrameBuilder                                     m_WindowFrame;
     std::pmr::vector<Submission>     m_PendingFrames;
     std::uint64_t                    m_RenderedFrames = 0;
     bool                             m_Rendering      = false;
@@ -69,36 +71,64 @@ void ValidateOutput(const std::shared_ptr<gfx::Texture>& target) {
 }
 
 bool PrepareWindowTarget(
-    const platform::PlatformHost&          app,
-    gfx::Device&                           device,
-    gfx::CommandQueues&                    queues,
-    gfx::BindlessUtils&                    bindings,
-    const std::shared_ptr<gfx::SwapChain>& swap_chain,
-    std::shared_ptr<gfx::Texture>&         target,
-    math::Color                            clear_color) {
+    const platform::PlatformHost&                 app,
+    gfx::Device&                                  device,
+    gfx::CommandQueues&                           queues,
+    gfx::BindlessUtils&                           bindings,
+    rg::RenderGraph*                              graph,
+    std::shared_ptr<gfx::SwapChain>&              swap_chain,
+    std::array<std::shared_ptr<gfx::Texture>, 2>& targets,
+    std::size_t&                                  target_index,
+    std::shared_ptr<gfx::Texture>&                active_target,
+    math::Color                                   clear_color) {
     ZoneScopedNS("Render.PrepareWindowTarget", 0);
-    // Window changes also include destruction, even when cached dimensions stay
-    // unchanged. Let the swapchain reconcile that state before rendering.
-    if (app.WindowSizeChanged() ||
-        (!app.WindowsMinimized() &&
-         (swap_chain->GetWidth() != app.GetWindowWidth() || swap_chain->GetHeight() != app.GetWindowHeight()))) {
+    const auto reset_targets = [&] {
+        for (auto& slot : targets) slot.reset();
+        active_target.reset();
+        target_index = 0;
+    };
+    const auto win = app.GetWindow();
+    if (!win.ptr || app.WindowsMinimized() || app.GetWindowWidth() == 0 || app.GetWindowHeight() == 0) {
+        if (!win.ptr && (swap_chain || active_target)) {
+            if (graph) graph->WaitIdle();
+            queues.WaitIdle();
+            reset_targets();
+            swap_chain.reset();
+        }
+        return false;
+    }
+    if (!swap_chain || swap_chain->GetDesc().window.ptr != win.ptr) {
+        if (swap_chain) {
+            if (graph) graph->WaitIdle();
+            queues.WaitIdle();
+            reset_targets();
+            swap_chain.reset();
+        }
+        swap_chain = gfx::SwapChain::Create(device, queues.Get(gfx::CommandType::Graphics),
+                                            {.name = "RenderApp", .window = win});
+    } else if (app.WindowSizeChanged() ||
+               swap_chain->GetWidth() != app.GetWindowWidth() || swap_chain->GetHeight() != app.GetWindowHeight()) {
         ZoneScopedNS("Render.ResizeSwapChain", 0);
+        if (graph) graph->WaitIdle();
+        reset_targets();
         swap_chain->Resize();
     }
-    if (app.WindowsMinimized() || app.GetWindowWidth() == 0 || app.GetWindowHeight() == 0) return false;
+    if (swap_chain->GetWidth() == 0 || swap_chain->GetHeight() == 0) return false;
 
-    if (target && (target->GetDesc().width != swap_chain->GetWidth() ||
-                   target->GetDesc().height != swap_chain->GetHeight() ||
-                   target->GetDesc().format != swap_chain->GetFormat())) {
-        target.reset();
+    auto& slot = targets[target_index];
+    if (slot && (slot->GetDesc().width != swap_chain->GetWidth() ||
+                 slot->GetDesc().height != swap_chain->GetHeight() ||
+                 slot->GetDesc().format != swap_chain->GetFormat())) {
+        if (graph) graph->WaitIdle();
+        reset_targets();
     }
-    if (!target) {
-        target = gfx::Texture::Create(
+    if (!slot) {
+        slot = gfx::Texture::Create(
             device,
             queues,
             bindings,
             {
-                .name        = "RendererWindowTarget",
+                .name        = std::pmr::string(std::format("RendererWindowTarget-{}", target_index)),
                 .width       = swap_chain->GetWidth(),
                 .height      = swap_chain->GetHeight(),
                 .format      = swap_chain->GetFormat(),
@@ -106,6 +136,8 @@ bool PrepareWindowTarget(
                 .usages      = gfx::TextureUsageFlags::RenderTarget | gfx::TextureUsageFlags::CopySrc,
             });
     }
+    active_target = slot;
+    target_index  = (target_index + 1) % targets.size();
     return true;
 }
 
@@ -127,8 +159,11 @@ void FinishFrame(rg::RenderGraph& graph, rg::TextureHandle color, const std::sha
     }
     if (!graph.Compile()) throw std::runtime_error("Renderer graph compilation failed");
     graph.Execute();
-    // Explicit sync until renderer/GUI draw state is audited for multi-frame overlap.
-    graph.WaitIdle();
+    // Offscreen captures wait immediately so callers can read back the target;
+    // interactive swapchain frames overlap on the RenderGraph's frame slots.
+    if (!swap_chain) {
+        graph.WaitIdle();
+    }
     {
         ZoneScopedNS("Render.ClearImportedResources", 0);
         graph.ClearImportedResources();
@@ -146,7 +181,7 @@ namespace hitagi::render {
 RenderContext::RenderContext(gfx::Device& device, gfx::CommandQueues& queues, gfx::BindlessUtils& bindings,
                              const platform::PlatformHost* window, math::Color clear_color)
     : m_Device(device), m_Queues(queues), m_Bindings(bindings), m_Window(window), m_ClearColor(clear_color) {
-    if (window) {
+    if (window && window->GetWindow().ptr) {
         m_SwapChain = gfx::SwapChain::Create(device, queues.Get(gfx::CommandType::Graphics),
                                              {.name = "RenderApp", .window = window->GetWindow()});
     }
@@ -180,8 +215,9 @@ void RenderContext::RenderPending() {
 
     auto frames = std::exchange(m_PendingFrames, {});
     for (const auto& frame : frames) ExecuteFrame(frame.build, frame.target);
-    if (m_WindowFrame && detail::PrepareWindowTarget(*m_Window, m_Device, m_Queues, m_Bindings,
-                                                     m_SwapChain, m_WindowTarget, m_ClearColor)) {
+    if (m_WindowFrame && detail::PrepareWindowTarget(*m_Window, m_Device, m_Queues, m_Bindings, m_Graph.get(),
+                                                     m_SwapChain, m_WindowTargets, m_WindowTargetIndex,
+                                                     m_WindowTarget, m_ClearColor)) {
         ExecuteFrame(m_WindowFrame, m_WindowTarget, m_SwapChain);
     }
     {
@@ -216,6 +252,7 @@ void RenderContext::Shutdown() {
     m_Graph.reset();
     m_PendingFrames.clear();
     m_WindowFrame = {};
+    for (auto& slot : m_WindowTargets) slot.reset();
     m_WindowTarget.reset();
     m_SwapChain.reset();
 }

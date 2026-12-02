@@ -1,5 +1,7 @@
 export module gfx.vulkan:utils;
+#if !defined(__ANDROID__)
 import interop.sdl;
+#endif
 import interop.fmt;
 import interop.spdlog;
 import interop.vulkan;
@@ -28,7 +30,6 @@ inline auto compute_physical_device_score(const vk::raii::PhysicalDevice& device
     int score = 0;
 
     const auto device_properties = device.getProperties();
-    const auto device_features   = device.getFeatures();
 
     if (device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
         score += 1000;
@@ -36,20 +37,30 @@ inline auto compute_physical_device_score(const vk::raii::PhysicalDevice& device
 
     score += device_properties.limits.maxImageDimension2D;
 
-    if (!device_features.geometryShader) {
-        score = 0;
-    }
-
     return score;
 }
 
-inline auto supports_descriptor_heap(const vk::raii::PhysicalDevice& device) -> bool {
+inline auto has_device_extension(const vk::raii::PhysicalDevice& device, std::string_view ext_name) -> bool {
     const auto extensions = device.enumerateDeviceExtensionProperties();
-    if (!std::ranges::any_of(extensions, [](const auto& extension) {
-            return std::string_view(extension.extensionName.data()) == vk::EXTDescriptorHeapExtensionName;
-        })) return false;
+    return std::ranges::any_of(extensions, [ext_name](const auto& extension) {
+        return std::string_view(extension.extensionName.data()) == ext_name;
+    });
+}
+
+inline auto supports_descriptor_heap(const vk::raii::PhysicalDevice& device) -> bool {
+    if (!has_device_extension(device, vk::EXTDescriptorHeapExtensionName)) return false;
     return device.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceDescriptorHeapFeaturesEXT>()
         .get<vk::PhysicalDeviceDescriptorHeapFeaturesEXT>().descriptorHeap;
+}
+
+inline auto supports_host_image_copy(const vk::raii::PhysicalDevice& device) -> bool {
+    if (!has_device_extension(device, vk::EXTHostImageCopyExtensionName)) return false;
+    return device.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceHostImageCopyFeaturesEXT>()
+        .get<vk::PhysicalDeviceHostImageCopyFeaturesEXT>().hostImageCopy;
+}
+
+inline auto supports_untyped_pointers(const vk::raii::PhysicalDevice& device) -> bool {
+    return has_device_extension(device, vk::KHRShaderUntypedPointersExtensionName);
 }
 
 inline auto get_queue_create_info(const vk::raii::PhysicalDevice& device) -> std::optional<vk::DeviceQueueCreateInfo> {
@@ -90,7 +101,7 @@ inline auto is_physical_suitable(const vk::raii::PhysicalDevice& physical_device
     if (!get_queue_create_info(physical_device) || !required_extensions.empty()) return false;
     const auto  features = physical_device.getFeatures2<vk::PhysicalDeviceFeatures2,
                                                         vk::PhysicalDeviceVulkan11Features,
-                                                        vk::PhysicalDeviceVulkan12Features, vk::PhysicalDeviceVulkan13Features, vk::PhysicalDeviceHostImageCopyFeaturesEXT>();
+                                                        vk::PhysicalDeviceVulkan12Features, vk::PhysicalDeviceVulkan13Features>();
     const auto& vulkan12 = features.get<vk::PhysicalDeviceVulkan12Features>();
     return features.get<vk::PhysicalDeviceVulkan11Features>().shaderDrawParameters &&
            vulkan12.bufferDeviceAddress &&
@@ -101,7 +112,6 @@ inline auto is_physical_suitable(const vk::raii::PhysicalDevice& physical_device
            vulkan12.timelineSemaphore &&
            features.get<vk::PhysicalDeviceVulkan13Features>().synchronization2 &&
            features.get<vk::PhysicalDeviceVulkan13Features>().dynamicRendering &&
-           features.get<vk::PhysicalDeviceHostImageCopyFeaturesEXT>().hostImageCopy &&
            (supports_descriptor_heap(physical_device) ||
             (vulkan12.descriptorBindingPartiallyBound &&
              vulkan12.descriptorBindingUpdateUnusedWhilePending &&
@@ -110,11 +120,13 @@ inline auto is_physical_suitable(const vk::raii::PhysicalDevice& physical_device
              vulkan12.descriptorBindingStorageBufferUpdateAfterBind));
 }
 
+#if !defined(__ANDROID__)
 inline auto get_sdl3_window_size(SDL_Window* window) -> math::vec2u {
     int width, height;
     SDL_GetWindowSizeInPixels(window, &width, &height);
     return {static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height)};
 }
+#endif
 
 inline constexpr auto get_command_label_color(CommandType type) {
     constexpr std::array graphics_color = {0.48f, 0.76f, 0.47f, 1.0f};
@@ -455,13 +467,14 @@ inline constexpr auto to_vk_buffer_usage(GPUBufferUsageFlags usages) noexcept ->
     return vk_usages;
 }
 
-inline constexpr auto to_vk_image_usage(TextureUsageFlags usages) noexcept -> vk::ImageUsageFlags {
+inline constexpr auto to_vk_image_usage(TextureUsageFlags usages, bool host_image_copy = true) noexcept -> vk::ImageUsageFlags {
     vk::ImageUsageFlags vk_usages;
     if (utils::has_flag(usages, TextureUsageFlags::CopySrc)) {
         vk_usages |= vk::ImageUsageFlagBits::eTransferSrc;
     }
     if (utils::has_flag(usages, TextureUsageFlags::CopyDst)) {
-        vk_usages |= vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eHostTransferEXT;
+        vk_usages |= vk::ImageUsageFlagBits::eTransferDst;
+        if (host_image_copy) vk_usages |= vk::ImageUsageFlagBits::eHostTransferEXT;
     }
     if (utils::has_flag(usages, TextureUsageFlags::SRV)) {
         vk_usages |= vk::ImageUsageFlagBits::eSampled;
@@ -910,7 +923,7 @@ inline constexpr auto to_vk_image_type(const TextureDesc& desc) noexcept -> vk::
     }
 }
 
-inline constexpr auto to_vk_image_create_info(const TextureDesc& desc) noexcept -> vk::ImageCreateInfo {
+inline constexpr auto to_vk_image_create_info(const TextureDesc& desc, bool host_image_copy = true) noexcept -> vk::ImageCreateInfo {
     return {
         .imageType = to_vk_image_type(desc),
         .format    = to_vk_format(desc.format),
@@ -923,7 +936,7 @@ inline constexpr auto to_vk_image_create_info(const TextureDesc& desc) noexcept 
         .arrayLayers   = desc.array_size,
         .samples       = vk::SampleCountFlagBits::e1,
         .tiling        = vk::ImageTiling::eOptimal,
-        .usage         = to_vk_image_usage(desc.usages),
+        .usage         = to_vk_image_usage(desc.usages, host_image_copy),
         .sharingMode   = vk::SharingMode::eExclusive,
         .initialLayout = vk::ImageLayout::eUndefined,
     };

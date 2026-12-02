@@ -48,6 +48,13 @@ TEST_P(RenderShaderLayoutTest, ToonFrameInstanceDrawAndResolveRecords) {
     EXPECT_NO_THROW(render::toon::ValidateResolveShaderLayout(*resolve));
 }
 
+TEST_P(RenderShaderLayoutTest, SkinningAndBlendShapeRecords) {
+    gfx::ShaderCompiler compiler("Skinning record ABI");
+    const auto          program = compiler.LoadProgram({.modules = {{.name = "skinning"}}}, GetParam());
+    EXPECT_NO_THROW(render::ValidateSkinShaderLayouts(*program));
+    EXPECT_NO_THROW(program->Compile("main", gfx::ShaderType::Compute));
+}
+
 TEST_P(RenderShaderLayoutTest, DeferredViewInstanceDrawHeaderLightArrayAndDebugRecords) {
     gfx::ShaderCompiler compiler("Deferred record ABI");
     const auto          gbuffer = compiler.LoadProgram({.modules = {{.name = "deferred_gbuffer"}}}, GetParam());

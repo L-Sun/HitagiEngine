@@ -403,11 +403,16 @@ void VulkanGraphicsCommandBuffer::BeginRendering(utils::optional_ref<TextureView
             area_width  = depth_stencil_texture.GetDesc().width;
             area_height = depth_stencil_texture.GetDesc().height;
         }
-        depth_attachment            = {
+        const auto depth_usages = depth_stencil_texture.GetDesc().usages;
+        const bool depth_needed_after =
+            utils::has_flag(depth_usages, TextureUsageFlags::SRV) ||
+            utils::has_flag(depth_usages, TextureUsageFlags::CopySrc);
+        const auto depth_store_op = depth_needed_after ? vk::AttachmentStoreOp::eStore : vk::AttachmentStoreOp::eDontCare;
+        depth_attachment          = {
             .imageView   = *vk_depth_stencil_view.image_view.value(),
             .imageLayout = to_vk_image_layout(depth_stencil_texture.GetCurrentLayout()),
             .loadOp      = clear_depth_stencil && depth_stencil_texture.GetDesc().clear_value ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad,
-            .storeOp     = vk::AttachmentStoreOp::eStore,
+            .storeOp     = depth_store_op,
             .clearValue  = clear_depth_stencil && depth_stencil_texture.GetDesc().clear_value
                                ? to_vk_clear_value(depth_stencil_texture.GetDesc().clear_value.value())
                                : vk::ClearValue{},
@@ -419,7 +424,7 @@ void VulkanGraphicsCommandBuffer::BeginRendering(utils::optional_ref<TextureView
                     .imageView   = *vk_depth_stencil_view.image_view.value(),
                     .imageLayout = to_vk_image_layout(depth_stencil_texture.GetCurrentLayout()),
                     .loadOp      = clear_depth_stencil && depth_stencil_texture.GetDesc().clear_value ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad,
-                    .storeOp     = vk::AttachmentStoreOp::eStore,
+                    .storeOp     = depth_store_op,
                     .clearValue  = clear_depth_stencil && depth_stencil_texture.GetDesc().clear_value
                                        ? to_vk_clear_value(depth_stencil_texture.GetDesc().clear_value.value())
                                        : vk::ClearValue{},
@@ -491,6 +496,19 @@ void VulkanGraphicsCommandBuffer::SetIndexBuffer(const GPUBuffer& buffer, std::s
 void VulkanGraphicsCommandBuffer::SetVertexBuffers(std::uint8_t                                             start_binding,
                                                    std::span<const std::reference_wrapper<const GPUBuffer>> buffers,
                                                    std::span<const std::size_t>                             offsets) {
+    if (buffers.size() <= 16) {
+        std::array<vk::Buffer, 16>     vk_buffers{};
+        std::array<vk::DeviceSize, 16> vk_offsets{};
+        for (std::size_t i = 0; i < buffers.size(); ++i) {
+            vk_buffers[i] = **static_cast<const VulkanBuffer&>(buffers[i].get()).buffer;
+            vk_offsets[i] = offsets[i];
+        }
+        GetCommandBuffer().bindVertexBuffers(
+            start_binding,
+            vk::ArrayProxy<const vk::Buffer>(static_cast<std::uint32_t>(buffers.size()), vk_buffers.data()),
+            vk::ArrayProxy<const vk::DeviceSize>(static_cast<std::uint32_t>(buffers.size()), vk_offsets.data()));
+        return;
+    }
     auto vk_buffers = buffers |
                       std::ranges::views::transform([](const auto& buffer) {
                           return **static_cast<const VulkanBuffer&>(buffer.get()).buffer;

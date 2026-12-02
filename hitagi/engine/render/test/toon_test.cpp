@@ -265,3 +265,80 @@ TEST_P(ToonRendererTest, InstancedOutlinesExpandEverySilhouette) {
     }
     asset::Texture::DestroyDefaultTexture();
 }
+
+TEST_P(ToonRendererTest, TransparentPassAlphaBlendsOverOpaqueWithoutOutline) {
+    auto                             device   = gfx::create_device(GetParam());
+    gfx::CommandQueues               queues(*device);
+    auto                             bindings = gfx::BindlessUtils::Create(*device);
+    gfx::ShaderCompiler              compiler("Toon transparent blend");
+    const asset::ResourceLoadContext context{*device, queues, *bindings, compiler};
+    render::toon::ToonRenderer       renderer(context, {.supersampling = false});
+    render::RenderContext            rendering(*device, queues, *bindings);
+    auto                             output = gfx::Texture::Create(*device, queues, *bindings, {
+                                                                       .width       = 64,
+                                                                       .height      = 64,
+                                                                       .format      = gfx::Format::R8G8B8A8_UNORM,
+                                                                       .clear_value = math::Color::Black(),
+                                                                       .usages      = gfx::TextureUsageFlags::RenderTarget | gfx::TextureUsageFlags::CopySrc,
+                                                                   });
+    auto opaque_mat = render::toon::CreateToonMaterial({
+        .base_color        = math::Color(0.0f, 0.0f, 1.0f, 1.0f),
+        .shadow_color      = math::Color::White(),
+        .specular_strength = 0.0f,
+        .rim_strength      = 0.0f,
+        .outline_width     = 0.0f,
+    });
+    auto blend_mat = render::toon::CreateToonMaterial({
+        .base_color        = math::Color(1.0f, 0.0f, 0.0f, 1.0f),
+        .shadow_color      = math::Color::White(),
+        .outline_color     = math::Color::Black(),
+        .specular_strength = 0.0f,
+        .rim_strength      = 0.0f,
+        .outline_width     = 4.0f,
+        .opacity           = 0.5f,
+        .alpha_blend       = true,
+    });
+    auto make_quad = [](std::shared_ptr<asset::Material> mat, float half_extent, float z) {
+        asset::VertexArray::Data vd;
+        vd[asset::VertexAttribute::Position] = core::Buffer(4 * sizeof(math::vec3f));
+        vd[asset::VertexAttribute::Normal]   = core::Buffer(4 * sizeof(math::vec3f));
+        vd[asset::VertexAttribute::UV0]      = core::Buffer(4 * sizeof(math::vec2f));
+        auto p                               = vd[asset::VertexAttribute::Position].Span<math::vec3f>();
+        p[0] = {-half_extent, -half_extent, z};
+        p[1] = {half_extent, -half_extent, z};
+        p[2] = {half_extent, half_extent, z};
+        p[3] = {-half_extent, half_extent, z};
+        std::ranges::fill(vd[asset::VertexAttribute::Normal].Span<math::vec3f>(), math::vec3f{0, 0, 1});
+        std::ranges::fill(vd[asset::VertexAttribute::UV0].Span<math::vec2f>(), math::vec2f{0.5f, 0.5f});
+        core::Buffer idx_buf(6 * sizeof(std::uint16_t));
+        auto         idx = idx_buf.Span<std::uint16_t>();
+        const std::array<std::uint16_t, 6> tris{0, 1, 2, 0, 2, 3};
+        std::ranges::copy(tris, idx.begin());
+        return std::make_shared<asset::Mesh>(
+            std::make_shared<asset::VertexArray>(4, std::move(vd)),
+            std::make_shared<asset::IndexArray>(asset::IndexType::UINT16, std::move(idx_buf)),
+            std::pmr::vector<asset::Mesh::SubMesh>{{.index_count = 6, .material = std::move(mat)}});
+    };
+    const auto       bg_mesh = make_quad(opaque_mat, 0.8f, 0.6f);
+    const auto       fg_mesh = make_quad(blend_mat, 0.4f, 0.4f);
+    const std::array items{
+        render::RenderDrawItem{.mesh = bg_mesh},
+        render::RenderDrawItem{.mesh = fg_mesh},
+    };
+    rendering.Submit(renderer.Capture({.draw_items = items, .light = {.direction_to_light = {0, 0, 1}, .intensity = 1.0f}}), output);
+    rendering.RenderPending();
+    const auto pixels = gfx::readback_texture(*device, queues, *bindings, *output);
+    const auto px     = [&](unsigned x, unsigned y) -> std::array<unsigned, 3> {
+        const auto* base = pixels.GetData() + (y * 64 + x) * 4;
+        return {std::to_integer<unsigned>(base[0]), std::to_integer<unsigned>(base[1]), std::to_integer<unsigned>(base[2])};
+    };
+    const auto center = px(32, 32);
+    EXPECT_GT(center[0], 100u);
+    EXPECT_LT(center[0], 160u);
+    EXPECT_GT(center[2], 100u);
+    EXPECT_LT(center[2], 160u);
+    const auto outer = px(12, 32);
+    EXPECT_LT(outer[0], 10u);
+    EXPECT_GT(outer[2], 230u);
+    asset::Texture::DestroyDefaultTexture();
+}

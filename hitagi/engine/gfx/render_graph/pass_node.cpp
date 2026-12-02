@@ -38,10 +38,12 @@ protected:
 
     virtual void Execute() = 0;
 
-    std::pmr::vector<GPUBufferEdge>       m_GPUBufferEdges;
-    std::pmr::vector<TextureEdge>         m_TextureEdges;
-    std::uint64_t                         m_AccessOwner;
-    std::pmr::unordered_set<SamplerNode*> m_Samplers;
+    std::pmr::vector<GPUBufferEdge>                      m_GPUBufferEdges;
+    std::pmr::vector<TextureEdge>                        m_TextureEdges;
+    std::pmr::unordered_map<const GPUBufferNode*, std::size_t> m_GPUBufferEdgeHeads;
+    std::pmr::unordered_map<const TextureNode*, std::size_t>   m_TextureEdgeHeads;
+    std::uint64_t                                        m_AccessOwner;
+    std::pmr::unordered_set<SamplerNode*>                m_Samplers;
 
     std::pmr::vector<gfx::GPUBufferBarrier> m_GPUBufferBarriers;
     std::pmr::vector<gfx::TextureBarrier>   m_TextureBarriers;

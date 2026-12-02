@@ -29,30 +29,49 @@ struct UiFrameConstant {
 struct UiBindlessInfo {
     hitagi::SimpleBuffer frame_constant;
     hitagi::SimpleBuffer primitives;
+    uint primitive_offset;
+    uint _pad;
 };
 struct UiVertex {
     float4 position : SV_Position;
     float2 pixel : TEXCOORD0;
-    nointerpolation uint instance : TEXCOORD1;
+    float2 uv : TEXCOORD1;
+    nointerpolation uint instance : TEXCOORD2;
+    nointerpolation uint fast_mode : TEXCOORD3;
 };
 
 UiVertex VSMain(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
     UiBindlessInfo bindings = hitagi::load_bindless<UiBindlessInfo>();
     UiFrameConstant frame = bindings.frame_constant.load<UiFrameConstant>();
-    GpuUiPrimitive gpu = bindings.primitives.load<GpuUiPrimitive>(instance_id * sizeof(GpuUiPrimitive));
+    uint idx = bindings.primitive_offset + instance_id;
+    GpuUiPrimitive gpu = bindings.primitives.load<GpuUiPrimitive>(idx * sizeof(GpuUiPrimitive));
     UiPrimitive p = gpu.primitive;
     const float2 corners[6] = {float2(0,0), float2(1,0), float2(1,1), float2(0,0), float2(1,1), float2(0,1)};
-    float2 expand = 1.0; // preserve the outer half of the antialiasing footprint
-    if (p.kind == 0) {
+    const bool has_clip = p.clip_rect.z > p.clip_rect.x && p.clip_rect.w > p.clip_rect.y;
+    const bool unrounded = all(p.corner_radius <= 0);
+    const bool pixel_aligned = all(frac(p.bounds) == 0);
+    uint fast_mode = 0;
+    if (pixel_aligned && !has_clip && unrounded && p.bounds.z > 0 && p.bounds.w > 0) {
+        if (p.kind == 2 && gpu.texture_size.y > 1) {
+            fast_mode = 1; // Plain axis-aligned 2D image (e.g. 3D viewport)
+        } else if (p.kind == 0 && p.style_params.x <= 0 && p.shadow_color.a <= 0 && p.extra_params.x == 0 && p.extra_params.y <= 0) {
+            fast_mode = 2; // Flat axis-aligned rectangle
+        }
+    }
+    float2 expand = fast_mode != 0 ? float2(0, 0) : float2(1, 1); // preserve the outer half of the antialiasing footprint
+    if (p.kind == 0 && fast_mode == 0) {
         expand.x += abs(p.extra_params.x) * p.bounds.w * 0.5;
         if (p.shadow_color.a > 0)
             expand += max(p.style_params.y, 0) + abs(p.style_params.zw);
     }
-    float2 pixel = p.bounds.xy - expand + corners[vertex_id] * (p.bounds.zw + 2 * expand);
+    float2 corner = corners[vertex_id];
+    float2 pixel = p.bounds.xy - expand + corner * (p.bounds.zw + 2 * expand);
     UiVertex output;
     output.position = float4((pixel - frame.display.xy) / frame.display.zw * float2(2,-2) + float2(-1,1), 0, 1);
     output.pixel = pixel;
-    output.instance = instance_id;
+    output.uv = lerp(p.uv_rect.xy, p.uv_rect.zw, corner);
+    output.instance = idx;
+    output.fast_mode = fast_mode;
     return output;
 }
 
@@ -85,7 +104,8 @@ float sliceCoordinate(float pixel, float extent, float sourceExtent, float befor
     return (before + (pixel - lo) / max(extent - lo - hi, 0.0001) * (sourceExtent - before - after)) / sourceExtent;
 }
 float4 sampleUi(GpuUiPrimitive gpu, float2 uv) {
-    // TextureDesc infers a native 1D texture when height == 1.
+    // Draw batches are grouped by (texture, sampler), so descriptor indices are
+    // dynamically uniform across every draw call (no NonUniformEXT waterfalling).
     if (gpu.texture_size.y == 1) {
         float x = saturate(uv.x) * gpu.texture_size.x - 0.5;
         int lo = int(floor(x)), end = int(gpu.texture_size.x) - 1;
@@ -116,28 +136,40 @@ float radialCoverage(float2 local, float2 size, float4 params) {
 
 float4 PSMain(UiVertex input) : SV_Target {
     UiBindlessInfo bindings = hitagi::load_bindless<UiBindlessInfo>();
+    if (input.fast_mode == 1) {
+        GpuUiPrimitive gpu = bindings.primitives.load<GpuUiPrimitive>(input.instance * sizeof(GpuUiPrimitive));
+        return gpu.primitive.fill_color * gpu.texture.sample_level<float4>(gpu.sampler.load(), input.uv, 0);
+    }
+    if (input.fast_mode == 2) {
+        UiPrimitive p = bindings.primitives.load<UiPrimitive>(input.instance * sizeof(GpuUiPrimitive));
+        float4 c = p.fill_color;
+        c.a *= p.extra_params.z > 0 ? saturate(p.extra_params.z) : 1;
+        return c;
+    }
     GpuUiPrimitive gpu = bindings.primitives.load<GpuUiPrimitive>(input.instance * sizeof(GpuUiPrimitive));
     UiPrimitive p = gpu.primitive;
     if (p.bounds.z <= 0 || p.bounds.w <= 0) return 0;
     float clip = 1;
     if (p.clip_rect.z > p.clip_rect.x && p.clip_rect.w > p.clip_rect.y)
         clip = coverage(roundedRect(input.pixel - p.clip_rect.xy, p.clip_rect.zw - p.clip_rect.xy, p.clip_radius));
-    float distance = rectDistance(p, input.pixel);
-    float outer = coverage(distance);
+    float distance = p.kind == 1 ? 0.0 : rectDistance(p, input.pixel);
+    float outer = p.kind == 1 ? 1.0 : coverage(distance);
     float2 local = input.pixel - p.bounds.xy;
     float4 color = p.fill_color;
     if (p.kind == 0) {
         if (p.extra_params.y > 0) color = lerp(color, p.fill_color_end, saturate(local.y / p.bounds.w));
-        float inner = coverage(distance + max(p.style_params.x, 0));
+        float inner = p.style_params.x > 0 ? coverage(distance + p.style_params.x) : outer;
         float border = max(outer - inner, 0);
         float alpha = color.a * inner + p.border_color.a * border;
         float3 rgb = color.rgb * color.a * inner + p.border_color.rgb * p.border_color.a * border;
-        float shadowDistance = rectDistance(p, input.pixel - p.style_params.zw);
-        float blur = max(p.style_params.y, 0);
-        float shadow = blur > 0 ? 1 - smoothstep(-blur, blur, shadowDistance) : coverage(shadowDistance);
-        float shadowAlpha = shadow * p.shadow_color.a * (1 - alpha);
-        rgb += p.shadow_color.rgb * shadowAlpha;
-        alpha += shadowAlpha;
+        if (p.shadow_color.a > 0) {
+            float shadowDistance = rectDistance(p, input.pixel - p.style_params.zw);
+            float blur = max(p.style_params.y, 0);
+            float shadow = blur > 0 ? 1 - smoothstep(-blur, blur, shadowDistance) : coverage(shadowDistance);
+            float shadowAlpha = shadow * p.shadow_color.a * (1 - alpha);
+            rgb += p.shadow_color.rgb * shadowAlpha;
+            alpha += shadowAlpha;
+        }
         color = float4(alpha > 0 ? rgb / alpha : float3(0), alpha);
         color.a *= p.extra_params.z > 0 ? saturate(p.extra_params.z) : 1;
     } else {
