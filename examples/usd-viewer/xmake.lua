@@ -1,3 +1,4 @@
+if not is_plat("android") then
 target("usd-viewer-lib")
     set_kind("static")
     add_files("*.cpp", "*.cppm")
@@ -17,3 +18,4 @@ target("usd-viewer-e2e")
     add_files("test/e2e.cpp")
     add_deps("usd-viewer-lib")
     set_rundir("$(projectdir)")
+end
