@@ -6,6 +6,7 @@ import ecs;
 import platform;
 import gfx;
 import asset;
+import audio;
 import physics;
 import gui;
 import debugger;
@@ -44,6 +45,14 @@ struct AssetPlugin {
     core::IOService&      files;
     core::JobSystem&      jobs;
     std::filesystem::path root = "assets";
+};
+struct AudioPlugin {
+    void Build(App& app) const {
+        if (!app.GetWorld().HasResource<audio::AudioDevice>())
+            app.GetWorld().EmplaceResource<audio::AudioDevice>(config);
+    }
+
+    audio::AudioDeviceConfig config{};
 };
 struct PhysicsPlugin {
     void Build(App& app) const { app.GetWorld().EmplaceResource<physics::PhysicsWorld>(jobs, config); }

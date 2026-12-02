@@ -6,6 +6,7 @@ export import ecs;
 export import platform;
 export import gfx;
 export import asset;
+export import audio;
 export import physics;
 export import gui;
 export import debugger;
