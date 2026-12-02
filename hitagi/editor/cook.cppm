@@ -57,8 +57,9 @@ enum class SceneCookState { Initial,
 
 struct EditorCookOptions {
     std::filesystem::path    asset_root_path;
-    const EditorCookContext* context     = nullptr;
-    SceneCookState           scene_state = SceneCookState::Initial;
+    const EditorCookContext* context       = nullptr;
+    SceneCookState           scene_state   = SceneCookState::Initial;
+    bool                     weld_vertices = false;
 };
 
 // HTGC binary writers, the cooked output consumed by the runtime (see docs/assets/cooked_binary_format.md).
@@ -406,29 +407,202 @@ auto BuildMeshRecord(
     StringTableBuilder&                               strings,
     SectionBuilder&                                   blob,
     const asset::Mesh&                                mesh,
-    std::span<const std::shared_ptr<asset::Material>> materials) -> asset::MeshRecord {
+    std::span<const std::shared_ptr<asset::Material>> materials,
+    bool                                              weld_vertices = false) -> asset::MeshRecord {
+    const bool can_weld =
+        weld_vertices && mesh.vertices && mesh.indices && mesh.vertices->Size() > 0 && mesh.indices->Size() > 0 &&
+        std::ranges::all_of(mesh.sub_meshes, [](const asset::Mesh::SubMesh& sm) { return sm.vertex_offset == 0; });
+
     std::pmr::vector<asset::VertexAttributeRecord> attributes;
-    if (mesh.vertices) {
+    auto              index_type   = asset::IndexType::UINT16;
+    std::uint64_t     index_count  = 0;
+    asset::BufferView index_view{};
+    std::uint64_t     vertex_count = mesh.vertices ? mesh.vertices->Size() : 0;
+
+    asset::ArrayRef   blend_shape_names{};
+    asset::BufferView blend_shape_ranges{};
+    asset::BufferView blend_shape_deltas{};
+
+    if (can_weld) {
+        struct RawAttrView {
+            asset::VertexAttribute attr;
+            const std::byte*       base   = nullptr;
+            std::size_t            stride = 0;
+        };
+        std::vector<RawAttrView> raw_attrs;
         magic_enum::enum_for_each<asset::VertexAttribute>([&](auto attr) {
             constexpr asset::VertexAttribute Attr = attr;
             const auto                       data = std::as_const(*mesh.vertices).Span<Attr>();
             if (data.empty()) return;
-            attributes.emplace_back(asset::VertexAttributeRecord{
-                .attribute = strings.Add(magic_enum::enum_name(Attr)),
-                .data      = blob.AppendBytes(std::as_bytes(data), asset::kCookedBlobAlignment),
+            raw_attrs.push_back({
+                .attr   = Attr,
+                .base   = reinterpret_cast<const std::byte*>(data.data()),
+                .stride = sizeof(asset::VertexDataType<Attr>),
             });
         });
-    }
 
-    auto              index_type  = asset::IndexType::UINT16;
-    std::uint64_t     index_count = 0;
-    asset::BufferView index_view{};
-    if (mesh.indices) {
-        index_type  = mesh.indices->Type();
-        index_count = mesh.indices->Size();
-        index_view  = index_type == asset::IndexType::UINT16
-                          ? blob.AppendBytes(std::as_bytes(std::as_const(*mesh.indices).Span<asset::IndexType::UINT16>()), asset::kCookedBlobAlignment)
-                          : blob.AppendBytes(std::as_bytes(std::as_const(*mesh.indices).Span<asset::IndexType::UINT32>()), asset::kCookedBlobAlignment);
+        const bool has_bs = mesh.blend_shapes && mesh.blend_shapes->TargetCount() > 0 &&
+                            mesh.blend_shapes->Ranges().size() == mesh.vertices->Size();
+        const auto bs_ranges = has_bs ? mesh.blend_shapes->Ranges() : std::span<const asset::BlendShapeVertexRange>{};
+        const auto bs_deltas = has_bs ? mesh.blend_shapes->Deltas() : std::span<const asset::BlendShapeDelta>{};
+
+        const std::size_t orig_vcount = mesh.vertices->Size();
+        const std::size_t orig_icount = mesh.indices->Size();
+        std::vector<std::uint32_t> remapped_indices(orig_icount);
+        std::vector<std::uint32_t> old_to_new(orig_vcount, std::numeric_limits<std::uint32_t>::max());
+        std::vector<std::uint32_t> unique_old_verts;
+        unique_old_verts.reserve(orig_vcount / 3 + 1);
+
+        const auto hash_bytes = [](std::uint64_t h, const void* ptr, std::size_t len) noexcept {
+            const auto* p = static_cast<const std::uint8_t*>(ptr);
+            for (std::size_t i = 0; i < len; ++i) {
+                h ^= static_cast<std::uint64_t>(p[i]);
+                h *= 1099511628211ull;
+            }
+            return h;
+        };
+
+        const auto hash_vertex = [&](std::uint32_t v) noexcept {
+            std::uint64_t h = 14695981039346656037ull;
+            for (const auto& a : raw_attrs) {
+                h = hash_bytes(h, a.base + static_cast<std::size_t>(v) * a.stride, a.stride);
+            }
+            if (has_bs) {
+                const auto r = bs_ranges[v];
+                h            = hash_bytes(h, &r.count, sizeof(r.count));
+                if (r.count > 0) {
+                    h = hash_bytes(h, bs_deltas.data() + r.offset, static_cast<std::size_t>(r.count) * sizeof(asset::BlendShapeDelta));
+                }
+            }
+            return h;
+        };
+
+        const auto same_vertex = [&](std::uint32_t a, std::uint32_t b) noexcept {
+            for (const auto& attr : raw_attrs) {
+                if (std::memcmp(attr.base + static_cast<std::size_t>(a) * attr.stride,
+                                attr.base + static_cast<std::size_t>(b) * attr.stride, attr.stride) != 0) {
+                    return false;
+                }
+            }
+            if (has_bs) {
+                const auto ra = bs_ranges[a];
+                const auto rb = bs_ranges[b];
+                if (ra.count != rb.count) return false;
+                if (ra.count > 0 &&
+                    std::memcmp(bs_deltas.data() + ra.offset, bs_deltas.data() + rb.offset,
+                                static_cast<std::size_t>(ra.count) * sizeof(asset::BlendShapeDelta)) != 0) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> buckets;
+        buckets.reserve(orig_vcount / 2 + 1);
+
+        const auto read_index = [&](std::size_t i) -> std::uint32_t {
+            if (mesh.indices->Type() == asset::IndexType::UINT16) {
+                return std::as_const(*mesh.indices).Span<asset::IndexType::UINT16>()[i];
+            }
+            return std::as_const(*mesh.indices).Span<asset::IndexType::UINT32>()[i];
+        };
+
+        for (std::size_t i = 0; i < orig_icount; ++i) {
+            const std::uint32_t old_v = read_index(i);
+            std::uint32_t       new_v = old_to_new[old_v];
+            if (new_v == std::numeric_limits<std::uint32_t>::max()) {
+                const std::uint64_t h      = hash_vertex(old_v);
+                auto&               bucket = buckets[h];
+                for (const std::uint32_t cand_new : bucket) {
+                    if (same_vertex(unique_old_verts[cand_new], old_v)) {
+                        new_v = cand_new;
+                        break;
+                    }
+                }
+                if (new_v == std::numeric_limits<std::uint32_t>::max()) {
+                    new_v = static_cast<std::uint32_t>(unique_old_verts.size());
+                    unique_old_verts.push_back(old_v);
+                    bucket.push_back(new_v);
+                }
+                old_to_new[old_v] = new_v;
+            }
+            remapped_indices[i] = new_v;
+        }
+
+        vertex_count = unique_old_verts.size();
+        for (const auto& a : raw_attrs) {
+            std::vector<std::byte> packed(vertex_count * a.stride);
+            for (std::size_t nv = 0; nv < vertex_count; ++nv) {
+                std::memcpy(packed.data() + nv * a.stride,
+                            a.base + static_cast<std::size_t>(unique_old_verts[nv]) * a.stride, a.stride);
+            }
+            attributes.emplace_back(asset::VertexAttributeRecord{
+                .attribute = strings.Add(magic_enum::enum_name(a.attr)),
+                .data      = blob.AppendBytes(packed, asset::kCookedBlobAlignment),
+            });
+        }
+
+        index_count = remapped_indices.size();
+        if (vertex_count <= std::numeric_limits<std::uint16_t>::max()) {
+            index_type = asset::IndexType::UINT16;
+            std::vector<std::uint16_t> idx16(remapped_indices.size());
+            for (std::size_t i = 0; i < remapped_indices.size(); ++i) idx16[i] = static_cast<std::uint16_t>(remapped_indices[i]);
+            index_view = blob.AppendBytes(std::as_bytes(std::span<const std::uint16_t>{idx16}), asset::kCookedBlobAlignment);
+        } else {
+            index_type = asset::IndexType::UINT32;
+            index_view = blob.AppendBytes(std::as_bytes(std::span<const std::uint32_t>{remapped_indices}), asset::kCookedBlobAlignment);
+        }
+
+        if (has_bs) {
+            std::pmr::vector<asset::StringRef> names;
+            names.reserve(mesh.blend_shapes->TargetCount());
+            for (const auto& target_name : mesh.blend_shapes->TargetNames())
+                names.push_back(strings.Add(target_name));
+            blend_shape_names = meta.AppendArray(std::span<const asset::StringRef>{names});
+
+            std::vector<asset::BlendShapeVertexRange> new_ranges(vertex_count);
+            std::vector<asset::BlendShapeDelta>       new_deltas;
+            new_deltas.reserve(bs_deltas.size() / 3 + 1);
+            for (std::size_t nv = 0; nv < vertex_count; ++nv) {
+                const auto r   = bs_ranges[unique_old_verts[nv]];
+                new_ranges[nv] = {.offset = static_cast<std::uint32_t>(new_deltas.size()), .count = r.count};
+                if (r.count > 0) {
+                    new_deltas.insert(new_deltas.end(), bs_deltas.begin() + r.offset, bs_deltas.begin() + r.offset + r.count);
+                }
+            }
+            blend_shape_ranges = blob.AppendBytes(std::as_bytes(std::span<const asset::BlendShapeVertexRange>{new_ranges}), asset::kCookedBlobAlignment);
+            blend_shape_deltas = blob.AppendBytes(std::as_bytes(std::span<const asset::BlendShapeDelta>{new_deltas}), asset::kCookedBlobAlignment);
+        }
+    } else {
+        if (mesh.vertices) {
+            magic_enum::enum_for_each<asset::VertexAttribute>([&](auto attr) {
+                constexpr asset::VertexAttribute Attr = attr;
+                const auto                       data = std::as_const(*mesh.vertices).Span<Attr>();
+                if (data.empty()) return;
+                attributes.emplace_back(asset::VertexAttributeRecord{
+                    .attribute = strings.Add(magic_enum::enum_name(Attr)),
+                    .data      = blob.AppendBytes(std::as_bytes(data), asset::kCookedBlobAlignment),
+                });
+            });
+        }
+
+        if (mesh.indices) {
+            index_type  = mesh.indices->Type();
+            index_count = mesh.indices->Size();
+            index_view  = index_type == asset::IndexType::UINT16
+                              ? blob.AppendBytes(std::as_bytes(std::as_const(*mesh.indices).Span<asset::IndexType::UINT16>()), asset::kCookedBlobAlignment)
+                              : blob.AppendBytes(std::as_bytes(std::as_const(*mesh.indices).Span<asset::IndexType::UINT32>()), asset::kCookedBlobAlignment);
+        }
+
+        if (mesh.blend_shapes && mesh.blend_shapes->TargetCount() > 0) {
+            std::pmr::vector<asset::StringRef> names;
+            names.reserve(mesh.blend_shapes->TargetCount());
+            for (const auto& target_name : mesh.blend_shapes->TargetNames())
+                names.push_back(strings.Add(target_name));
+            blend_shape_names  = meta.AppendArray(std::span<const asset::StringRef>{names});
+            blend_shape_ranges = blob.AppendBytes(std::as_bytes(mesh.blend_shapes->Ranges()), asset::kCookedBlobAlignment);
+            blend_shape_deltas = blob.AppendBytes(std::as_bytes(mesh.blend_shapes->Deltas()), asset::kCookedBlobAlignment);
+        }
     }
 
     const auto sub_meshes = mesh.sub_meshes |
@@ -446,13 +620,16 @@ auto BuildMeshRecord(
                             std::ranges::to<std::pmr::vector<asset::SubMeshRecord>>();
 
     return {
-        .name         = strings.Add(mesh.GetName()),
-        .vertex_count = mesh.vertices ? mesh.vertices->Size() : 0,
-        .attributes   = meta.AppendArray(std::span<const asset::VertexAttributeRecord>{attributes}),
-        .index_type   = strings.Add(magic_enum::enum_name(index_type)),
-        .index_count  = index_count,
-        .indices      = index_view,
-        .sub_meshes   = meta.AppendArray(std::span<const asset::SubMeshRecord>{sub_meshes}),
+        .name               = strings.Add(mesh.GetName()),
+        .vertex_count       = vertex_count,
+        .attributes         = meta.AppendArray(std::span<const asset::VertexAttributeRecord>{attributes}),
+        .index_type         = strings.Add(magic_enum::enum_name(index_type)),
+        .index_count        = index_count,
+        .indices            = index_view,
+        .sub_meshes         = meta.AppendArray(std::span<const asset::SubMeshRecord>{sub_meshes}),
+        .blend_shape_names  = blend_shape_names,
+        .blend_shape_ranges = blend_shape_ranges,
+        .blend_shape_deltas = blend_shape_deltas,
     };
 }
 
@@ -586,8 +763,6 @@ auto CookEditorScene(asset::Scene& scene, EditorCookOptions options) -> core::Bu
     for (auto entity : entities) {
         if (entity.Has<asset::AnimationPose>() || entity.Has<asset::RigInstance>() || entity.Has<asset::MotionPlayer>())
             throw std::runtime_error("HTGC does not yet serialize pose producers or animation rigs; keep the runtime binding in the host");
-        if (entity.Has<physics::CharacterPhysics>())
-            throw std::runtime_error("HTGC does not yet serialize runtime physics rigs; use USD import");
         if (!entity.Has<asset::Transform>() || !entity.Has<asset::RelationShip>())
             throw std::runtime_error("Cooked scene nodes require Transform and RelationShip");
         const auto& t = entity.Get<asset::Transform>();
@@ -693,7 +868,7 @@ auto CookEditorScene(asset::Scene& scene, EditorCookOptions options) -> core::Bu
     std::vector<asset::MaterialRecord> materials;
     for (const auto& material : assets.materials) materials.emplace_back(BuildMaterialRecord(meta, strings, *material, options));
     std::vector<asset::MeshRecord> meshes;
-    for (const auto& mesh : assets.meshes) meshes.emplace_back(BuildMeshRecord(meta, strings, blob, *mesh, assets.materials));
+    for (const auto& mesh : assets.meshes) meshes.emplace_back(BuildMeshRecord(meta, strings, blob, *mesh, assets.materials, options.weld_vertices));
     std::vector<asset::SkinRecord> skins;
     for (const auto& skin : skin_assets) {
         std::vector<asset::AffineMatrixRecord> matrices;

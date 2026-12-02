@@ -298,7 +298,28 @@ auto MeshFromRecord(const CookedReader& reader, const MeshRecord& record, std::s
             throw std::runtime_error("Invalid submesh material reference");
         sub_meshes.push_back({.index_count = sub_mesh.index_count, .index_offset = sub_mesh.index_offset, .vertex_offset = sub_mesh.vertex_offset, .material = sub_mesh.material_index == kCookedInvalidIndex ? nullptr : materials[sub_mesh.material_index]});
     }
-    return std::make_shared<Mesh>(std::move(vertices), std::move(indices), std::move(sub_meshes), name);
+    std::shared_ptr<BlendShapes> blend_shapes;
+    if (record.blend_shape_names.count > 0) {
+        std::pmr::vector<std::pmr::string> target_names;
+        target_names.reserve(static_cast<std::size_t>(record.blend_shape_names.count));
+        for (const auto name_ref : reader.ReadArray<StringRef>(record.blend_shape_names)) {
+            target_names.emplace_back(reader.GetString(name_ref));
+        }
+        const auto ranges_bytes = reader.GetBlob(record.blend_shape_ranges);
+        if (ranges_bytes.size() != record.vertex_count * sizeof(BlendShapeVertexRange))
+            throw std::runtime_error("Cooked BlendShape ranges byte size mismatch");
+        std::pmr::vector<BlendShapeVertexRange> ranges(static_cast<std::size_t>(record.vertex_count));
+        std::memcpy(ranges.data(), ranges_bytes.data(), ranges_bytes.size());
+
+        const auto deltas_bytes = reader.GetBlob(record.blend_shape_deltas);
+        if (deltas_bytes.size() % sizeof(BlendShapeDelta) != 0)
+            throw std::runtime_error("Cooked BlendShape deltas byte size mismatch");
+        std::pmr::vector<BlendShapeDelta> deltas(deltas_bytes.size() / sizeof(BlendShapeDelta));
+        if (!deltas.empty()) std::memcpy(deltas.data(), deltas_bytes.data(), deltas_bytes.size());
+
+        blend_shapes = BlendShapes::FromCooked(record.vertex_count, std::move(target_names), std::move(ranges), std::move(deltas), name);
+    }
+    return std::make_shared<Mesh>(std::move(vertices), std::move(indices), std::move(sub_meshes), name, std::move(blend_shapes));
 }
 
 auto CameraParametersFromRecord(const CameraRecord& record) -> CameraComponent {
@@ -453,7 +474,21 @@ auto ParseCookedScene(std::span<const std::byte> data, const std::filesystem::pa
                 for (unsigned column = 0; column < 4; ++column)
                     matrices[i][row][column] = packed.values[row * 4 + column];
         }
-        skins.emplace_back(std::make_shared<Skin>(std::move(matrices), reader.GetString(record.name)));
+        auto candidate = std::make_shared<Skin>(std::move(matrices), reader.GetString(record.name));
+        // Deduplicate identical skins at load time so shared-skeleton submeshes compare Skin by pointer.
+        std::shared_ptr<Skin> matched;
+        const auto            cand_hash = candidate->GetInverseBindHash();
+        const auto            cand_ibm  = candidate->GetInverseBindMatrices();
+        for (const auto& existing : skins) {
+            if (existing->GetInverseBindHash() != cand_hash) continue;
+            const auto exist_ibm = existing->GetInverseBindMatrices();
+            if (exist_ibm.size() == cand_ibm.size() &&
+                std::memcmp(exist_ibm.data(), cand_ibm.data(), cand_ibm.size() * sizeof(mat4f)) == 0) {
+                matched = existing;
+                break;
+            }
+        }
+        skins.emplace_back(matched ? std::move(matched) : std::move(candidate));
     }
     const auto               clips = reader.ReadArray<AnimationClipRecord>(root.clips) |
                                      std::views::transform([&](const auto& record) { return ClipFromRecord(reader, record); }) |

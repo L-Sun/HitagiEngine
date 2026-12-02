@@ -376,3 +376,95 @@ TEST(UsdSkelImportTest, InvalidMaterialSubsetsAreRejected) {
     const auto path = usd_skel_test::Write("usd-incomplete-material-partition.usda", source);
     EXPECT_THROW(importer.Import(jobs, path), std::runtime_error);
 }
+
+TEST(UsdSkelImportTest, BlendShapeImportCoordinatesDeformationAndValidation) {
+    core::JobSystem  jobs;
+    UsdSceneImporter importer;
+    const auto       valid_source = R"(#usda 1.0
+(
+    defaultPrim = "Char"
+    upAxis = "Y"
+    metersPerUnit = 0.01
+)
+def SkelRoot "Char" (prepend apiSchemas = ["SkelBindingAPI"]) {
+    rel skel:skeleton = </Char/Skeleton>
+    def Skeleton "Skeleton" {
+        uniform token[] joints = ["Root"]
+        uniform matrix4d[] restTransforms = [( (1,0,0,0), (0,1,0,0), (0,0,1,0), (0,0,0,1) )]
+        uniform matrix4d[] bindTransforms = [( (1,0,0,0), (0,1,0,0), (0,0,1,0), (0,0,0,1) )]
+    }
+    def Mesh "Face" (prepend apiSchemas = ["SkelBindingAPI"]) {
+        point3f[] points = [(0,0,0), (10,0,0), (0,10,0)]
+        normal3f[] normals = [(0,0,1), (0,0,1), (0,0,1)] (interpolation = "vertex")
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        int[] primvars:skel:jointIndices = [0, 0, 0] (interpolation = "vertex"; elementSize = 1)
+        float[] primvars:skel:jointWeights = [1, 1, 1] (interpolation = "vertex"; elementSize = 1)
+        uniform token[] skel:blendShapes = ["blink", "smile"]
+        rel skel:blendShapeTargets = [</Char/Face/Blink>, </Char/Face/Smile>]
+        def BlendShape "Blink" {
+            uniform int[] pointIndices = [2]
+            uniform vector3f[] offsets = [(0, -5, 0)]
+            uniform vector3f[] normalOffsets = [(0, 1, 0)]
+        }
+        def BlendShape "Smile" {
+            uniform int[] pointIndices = [1]
+            uniform vector3f[] offsets = [(2, 3, 0)]
+        }
+    }
+}
+)";
+    const auto path  = usd_skel_test::Write("usd-blendshape-valid.usda", valid_source);
+    const auto scene = importer.Import(jobs, path);
+    ASSERT_TRUE(scene);
+    auto face = usd_skel_test::MeshNamed(*scene, "Face", "Char");
+    ASSERT_TRUE(face);
+    const auto mesh = face.Get<asset::MeshComponent>().mesh;
+    ASSERT_TRUE(mesh->blend_shapes);
+    ASSERT_EQ(mesh->blend_shapes->TargetCount(), 2u);
+    EXPECT_EQ(mesh->blend_shapes->TargetNames()[0], "blink");
+    EXPECT_EQ(mesh->blend_shapes->TargetNames()[1], "smile");
+
+    auto& skinned = face.Get<asset::SkinnedMesh>();
+    ASSERT_TRUE(skinned.SetMorphWeight(*mesh, "blink", 0.5f));
+    ASSERT_TRUE(skinned.SetMorphWeight(*mesh, "smile", 1.0f));
+    usd_skel_test::UpdateCpuReference(scene->GetWorld(), jobs, 0.0);
+    ASSERT_TRUE(skinned.deformed_vertices);
+    const auto pos = skinned.deformed_vertices->Span<asset::VertexAttribute::Position>();
+    const auto nrm = skinned.deformed_vertices->Span<asset::VertexAttribute::Normal>();
+    // metersPerUnit = 0.01: point 1 = (0.10, 0, 0) + (0.02, 0.03, 0) = (0.12, 0.03, 0)
+    EXPECT_NEAR(pos[1].x, 0.12f, 1e-5f);
+    EXPECT_NEAR(pos[1].y, 0.03f, 1e-5f);
+    // point 2 = (0, 0.10, 0) + 0.5 * (0, -0.05, 0) = (0, 0.075, 0)
+    EXPECT_NEAR(pos[2].y, 0.075f, 1e-5f);
+    // normal 2 = normalize((0,0,1) + 0.5*(0,1,0)) = normalize(0, 0.5, 1)
+    const auto expected_nrm = math::normalize(math::vec3f{0.0f, 0.5f, 1.0f});
+    EXPECT_NEAR(nrm[2].y, expected_nrm.y, 1e-5f);
+    EXPECT_NEAR(nrm[2].z, expected_nrm.z, 1e-5f);
+
+    // Cooking meshes with blend shapes must preserve target names and sparse deltas bit-exactly (HTGC v10).
+    {
+        const auto cooked = CookEditorScene(*scene);
+        core::IOService     io;
+        asset::AssetService assets(io, jobs);
+        const auto          reloaded = assets.LoadCookedScene(cooked);
+        ASSERT_TRUE(reloaded);
+        bool found_morphs = false;
+        for (auto e : reloaded->GetWorld().GetEntityManager().GetEntities<asset::MeshComponent>()) {
+            const auto& m = e.Get<asset::MeshComponent>().mesh;
+            if (m && m->blend_shapes) {
+                found_morphs = true;
+                ASSERT_EQ(m->blend_shapes->TargetCount(), 2u);
+                EXPECT_EQ(m->blend_shapes->TargetNames()[0], "blink");
+                EXPECT_EQ(m->blend_shapes->TargetNames()[1], "smile");
+                EXPECT_EQ(m->blend_shapes->Deltas().size(), mesh->blend_shapes->Deltas().size());
+            }
+        }
+        EXPECT_TRUE(found_morphs);
+    }
+
+    // Invalid point index out of range must be rejected.
+    std::string bad_idx = valid_source;
+    usd_skel_test::Replace(bad_idx, "pointIndices = [2]", "pointIndices = [9]");
+    EXPECT_THROW(importer.Import(jobs, usd_skel_test::Write("usd-blendshape-bad-idx.usda", bad_idx)), std::runtime_error);
+}

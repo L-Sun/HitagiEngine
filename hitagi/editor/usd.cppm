@@ -400,6 +400,7 @@ struct MeshData {
     std::size_t                     vertex_count;
     std::string                     name;
     std::pmr::vector<Mesh::SubMesh> sub_meshes;
+    std::shared_ptr<BlendShapes>    blend_shapes;
 };
 
 static auto BuildMesh(
@@ -785,33 +786,149 @@ static void ImportSkeletons(Scene& scene, const std::vector<std::pair<pxr::UsdPr
         }
     }
 
+    const auto import_blend_shapes = [&](const pxr::UsdPrim& prim, const pxr::UsdGeomMesh& usd_mesh,
+                                         const ExpandedMeshTopology& topology, std::size_t point_count,
+                                         const std::string& path) -> std::shared_ptr<BlendShapes> {
+        const pxr::UsdSkelBindingAPI binding(prim);
+        pxr::SdfPathVector           target_paths;
+        if (!binding.GetBlendShapeTargetsRel().GetTargets(&target_paths) || target_paths.empty()) return nullptr;
+
+        pxr::VtArray<pxr::TfToken> order;
+        binding.GetBlendShapesAttr().Get(&order);
+        if (!order.empty() && order.size() != target_paths.size())
+            throw std::runtime_error("USD skel:blendShapes and skel:blendShapeTargets size mismatch: " + path);
+
+        // Build reverse map: USD point index -> all expanded vertex indices.
+        std::vector<std::vector<std::uint32_t>> point_to_expanded(point_count);
+        for (std::size_t ev = 0; ev < topology.point_indices.size(); ++ev) {
+            const auto p = topology.point_indices[ev];
+            if (p < point_count) point_to_expanded[p].push_back(static_cast<std::uint32_t>(ev));
+        }
+
+        std::pmr::vector<BlendShapeTargetInput> targets;
+        targets.reserve(target_paths.size());
+        for (std::size_t s = 0; s < target_paths.size(); ++s) {
+            const auto bs_prim = stage->GetPrimAtPath(target_paths[s]);
+            if (!bs_prim) throw std::runtime_error("Missing USD blend shape target prim: " + target_paths[s].GetString());
+            const pxr::UsdSkelBlendShape bs(bs_prim);
+            if (!bs) throw std::runtime_error("USD blend shape target is not a BlendShape prim: " + target_paths[s].GetString());
+            const auto bs_path = bs_prim.GetPath().GetString();
+            if (!bs.GetInbetweens().empty())
+                throw std::runtime_error("USD blend shape inbetweens are not supported: " + bs_path);
+
+            pxr::VtArray<pxr::GfVec3f> offsets, normal_offsets;
+            pxr::VtArray<int>          point_indices;
+            bs.GetOffsetsAttr().Get(&offsets);
+            const bool has_normals = bs.GetNormalOffsetsAttr().Get(&normal_offsets) && !normal_offsets.empty();
+            const bool has_indices = bs.GetPointIndicesAttr().Get(&point_indices) && !point_indices.empty();
+
+            if (has_indices) {
+                if (offsets.size() != point_indices.size())
+                    throw std::runtime_error("USD blend shape offsets/pointIndices mismatch: " + bs_path);
+                if (has_normals && normal_offsets.size() != point_indices.size())
+                    throw std::runtime_error("USD blend shape normalOffsets/pointIndices mismatch: " + bs_path);
+            } else {
+                if (!offsets.empty() && offsets.size() != point_count)
+                    throw std::runtime_error("USD blend shape dense offsets size mismatch: " + bs_path);
+                if (has_normals && normal_offsets.size() != point_count)
+                    throw std::runtime_error("USD blend shape dense normalOffsets size mismatch: " + bs_path);
+            }
+
+            BlendShapeTargetInput target;
+            if (s < order.size() && !order[s].IsEmpty())
+                target.name = std::pmr::string(order[s].GetString());
+            else
+                target.name = std::pmr::string(bs_prim.GetName().GetString());
+
+            const std::size_t entry_count = has_indices ? point_indices.size() : offsets.size();
+            std::vector<std::uint8_t> seen_point(point_count, 0);
+            for (std::size_t k = 0; k < entry_count; ++k) {
+                const int p_signed = has_indices ? point_indices[k] : static_cast<int>(k);
+                if (p_signed < 0 || std::size_t(p_signed) >= point_count)
+                    throw std::runtime_error("USD blend shape point index out of range: " + bs_path);
+                const auto p = static_cast<std::size_t>(p_signed);
+                if (seen_point[p])
+                    throw std::runtime_error("Duplicate point index in USD blend shape: " + bs_path);
+                seen_point[p] = 1;
+
+                const vec3f raw_pos = ToVec3f(offsets[k]);
+                if (!std::isfinite(raw_pos.x) || !std::isfinite(raw_pos.y) || !std::isfinite(raw_pos.z))
+                    throw std::runtime_error("Non-finite USD blend shape offset: " + bs_path);
+                const vec3f pos_delta = coordinates.Position(raw_pos);
+                vec3f       nrm_delta{};
+                if (has_normals) {
+                    const vec3f raw_nrm = ToVec3f(normal_offsets[k]);
+                    if (!std::isfinite(raw_nrm.x) || !std::isfinite(raw_nrm.y) || !std::isfinite(raw_nrm.z))
+                        throw std::runtime_error("Non-finite USD blend shape normalOffset: " + bs_path);
+                    nrm_delta = coordinates.Direction(raw_nrm);
+                }
+                if (pos_delta.x == 0.0f && pos_delta.y == 0.0f && pos_delta.z == 0.0f &&
+                    nrm_delta.x == 0.0f && nrm_delta.y == 0.0f && nrm_delta.z == 0.0f) continue;
+
+                for (const auto ev : point_to_expanded[p]) {
+                    target.vertex_indices.push_back(ev);
+                    target.position_deltas.push_back(pos_delta);
+                    if (has_normals) target.normal_deltas.push_back(nrm_delta);
+                }
+            }
+            targets.push_back(std::move(target));
+        }
+        return std::make_shared<BlendShapes>(topology.point_indices.size(), targets, usd_mesh.GetPrim().GetName().GetString());
+    };
+
+    const auto has_blend_shapes = [](const pxr::UsdPrim& prim) -> bool {
+        pxr::SdfPathVector targets;
+        return pxr::UsdSkelBindingAPI(prim).GetBlendShapeTargetsRel().GetTargets(&targets) && !targets.empty();
+    };
+    // Compare influence streams before deduplicating: inherited primvars can differ.
     // Mesh prototypes may be shared, but the joint list belongs to each instance.
     // Compare influence streams before deduplicating: inherited primvars can differ.
     std::unordered_map<std::string, std::vector<std::shared_ptr<Skin>>> skins;
     for (auto [prim, entity] : prim_entities) {
         if (!mesh_data.contains(entity)) continue;
         const auto query = cache.GetSkinningQuery(prim);
-        if (query && query.HasBlendShapes()) throw std::runtime_error("USD blend shapes are not supported: " + prim.GetPath().GetString());
         if (!query || !query.HasJointInfluences()) {
             const pxr::UsdGeomPrimvarsAPI primvars(prim);
             if (primvars.FindPrimvarWithInheritance(pxr::TfToken("skel:jointIndices")).HasValue() ||
                 primvars.FindPrimvarWithInheritance(pxr::TfToken("skel:jointWeights")).HasValue())
                 throw std::runtime_error("Missing or invalid USD skin influences/SkelRoot: " + prim.GetPath().GetString());
+            if (has_blend_shapes(prim)) {
+                const auto             path = prim.GetPath().GetString();
+                const pxr::UsdGeomMesh usd_mesh(prim);
+                pxr::VtArray<pxr::GfVec3f> points;
+                pxr::VtArray<int>          counts, face_indices;
+                usd_mesh.GetPointsAttr().Get(&points);
+                usd_mesh.GetFaceVertexCountsAttr().Get(&counts);
+                usd_mesh.GetFaceVertexIndicesAttr().Get(&face_indices);
+                const auto topology = BuildExpandedTopology(counts, face_indices);
+                mesh_data.at(entity).blend_shapes = import_blend_shapes(prim, usd_mesh, topology, points.size(), path);
+            }
             continue;
         }
         const auto path = prim.GetPath().GetString();
         if (query.GetSkinningMethod().GetString() != "classicLinear") throw std::runtime_error("Only classicLinear USD skinning is supported: " + path);
-        pxr::VtArray<pxr::TfToken> blend_shapes;
-        if (query.GetBlendShapeOrder(&blend_shapes) && !blend_shapes.empty()) throw std::runtime_error("USD blend shapes are not supported: " + path);
-        std::vector<double> binding_times;
-        query.GetTimeSamples(&binding_times);
-        if (binding_times.size() > 1) throw std::runtime_error("Animated USD skin bindings are not supported: " + path);
+        // UsdSkelSkinningQuery::GetTimeSamples throws on null optional attributes
+        // (e.g. unauthored geomBindTransform); check each authored attribute directly.
+        const auto check_static = [&](const auto& attr) {
+            if (!attr) return;
+            std::vector<double> times;
+            attr.GetTimeSamples(&times);
+            if (times.size() > 1) throw std::runtime_error("Animated USD skin bindings are not supported: " + path);
+        };
+        check_static(query.GetJointIndicesPrimvar());
+        check_static(query.GetJointWeightsPrimvar());
+        check_static(query.GetGeomBindTransformAttr());
         const auto bound = pxr::UsdSkelBindingAPI(prim).GetInheritedSkeleton();
+        if (!bound) throw std::runtime_error("Missing inherited USD skeleton: " + path);
         const auto found = skeletons.find(bound.GetPath().GetString());
         if (found == skeletons.end()) throw std::runtime_error("Bound USD skeleton is outside the imported scene: " + path);
         const auto&                skeleton = found->second;
         pxr::VtArray<pxr::TfToken> joint_order;
-        if (!query.GetJointOrder(&joint_order)) joint_order = cache.GetSkelQuery(bound).GetJointOrder();
+        if (!query.GetJointOrder(&joint_order)) {
+            const auto skel_q = cache.GetSkelQuery(bound);
+            if (!skel_q) throw std::runtime_error("Invalid USD SkelQuery for bound skeleton: " + bound.GetPath().GetString());
+            joint_order = skel_q.GetJointOrder();
+        }
         std::vector<ecs::Entity> joints;
         std::vector<mat4f>       inverse_bind;
         const auto               geom_bind = query.GetGeomBindTransform(pxr::UsdTimeCode(start));
@@ -876,6 +993,9 @@ static void ImportSkeletons(Scene& scene, const std::vector<std::pair<pxr::UsdPr
             auto values                                   = data.attributes[VertexAttribute::BlendWeight].Span<VertexDataType<VertexAttribute::BlendWeight>>();
 
             for (std::size_t i = 0; i < topology.point_indices.size(); ++i) values[i] = weights_per_point.at(topology.point_indices[i]);
+        }
+        if (has_blend_shapes(prim)) {
+            data.blend_shapes = import_blend_shapes(prim, usd_mesh, topology, points.size(), path);
         }
         const auto key             = UsdResourceKey(prim);
         auto&      skin_candidates = skins[key];
@@ -1012,6 +1132,8 @@ auto UsdSceneImporter::Import(
                     return a.index_count == b.index_count && a.index_offset == b.index_offset && a.vertex_offset == b.vertex_offset && a.material == b.material;
                 }) ||
                 !std::ranges::equal(mesh->indices->GetIndexData().cpu_buffer.Span<const std::byte>(), data.indices.Span<const std::byte>())) return false;
+            if (static_cast<bool>(mesh->blend_shapes) != static_cast<bool>(data.blend_shapes)) return false;
+            if (mesh->blend_shapes && !mesh->blend_shapes->Equals(*data.blend_shapes)) return false;
             bool equal = true;
             magic_enum::enum_for_each<VertexAttribute>([&](VertexAttribute attr) {
                 const auto attribute = mesh->vertices->GetAttributeData(attr);
@@ -1022,7 +1144,7 @@ auto UsdSceneImporter::Import(
             });
             return equal;
         });
-        auto       mesh       = shared != candidates.end() ? *shared : candidates.emplace_back(std::make_shared<Mesh>(std::make_shared<VertexArray>(data.vertex_count, std::move(data.attributes), data.name + "-vertices"), std::make_shared<IndexArray>(IndexType::UINT32, std::move(data.indices), data.name + "-indices"), std::move(data.sub_meshes), data.name));
+        auto       mesh       = shared != candidates.end() ? *shared : candidates.emplace_back(std::make_shared<Mesh>(std::make_shared<VertexArray>(data.vertex_count, std::move(data.attributes), data.name + "-vertices"), std::make_shared<IndexArray>(IndexType::UINT32, std::move(data.indices), data.name + "-indices"), std::move(data.sub_meshes), data.name, std::move(data.blend_shapes)));
         entity.Emplace<MeshComponent>(std::move(mesh));
     }
     if (!scene->GetWorld().GetEntityManager().GetEntities<physics::CharacterPhysics>().empty())

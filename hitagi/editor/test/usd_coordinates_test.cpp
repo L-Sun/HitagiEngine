@@ -159,7 +159,7 @@ TEST(UsdCoordinatesTest, ZUpCentimetersSkinPoseRootMotionAndV9RoundTrip) {
     const auto       scene_bytes = CookEditorScene(*imported);
     CookedFileHeader header;
     std::memcpy(&header, scene_bytes.GetData(), sizeof(header));
-    EXPECT_EQ(header.version, 9u);
+    EXPECT_EQ(header.version, asset::kCookedVersion);
     auto loaded        = assets.LoadCookedScene(scene_bytes);
     auto loaded_layout = Layout(*loaded);
     Near(loaded_layout->GetJoints()[1].rest.ToMatrix(), layout->GetJoints()[1].rest.ToMatrix());
@@ -167,7 +167,7 @@ TEST(UsdCoordinatesTest, ZUpCentimetersSkinPoseRootMotionAndV9RoundTrip) {
     auto       definition   = std::make_shared<MotionDefinition>(std::pmr::vector<MotionState>{{.name = "walk", .clip = clip, .root_target = 0}}, std::pmr::vector<MotionTransition>{}, "walk");
     const auto motion_bytes = CookEditorMotion(*definition);
     std::memcpy(&header, motion_bytes.GetData(), sizeof(header));
-    EXPECT_EQ(header.version, 9u);
+    EXPECT_EQ(header.version, asset::kCookedVersion);
     auto         loaded_motion = assets.LoadCookedMotion(motion_bytes.Span<const std::byte>());
     MotionPlayer motion(definition, layout), restored_motion(loaded_motion, loaded_layout);
     const auto   expected_root = translate(vec3f(1, 0, -2)) * rotate(axis_angle_to_quaternion(vec3f(0, 1, 0), deg2rad(90.0f)));

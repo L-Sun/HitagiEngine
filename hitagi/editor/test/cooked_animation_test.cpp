@@ -203,7 +203,7 @@ TEST_F(CookedAnimationTest, CompactAffineSparseChannelsAndSharedTimeArrays) {
     auto       data   = CookEditorScene(*source);
     const auto header = Read<CookedFileHeader>(data, 0);
     const auto scene  = Read<SceneRecord>(data, header.meta.offset + header.root_offset);
-    EXPECT_EQ(header.version, 9u);
+    EXPECT_EQ(header.version, asset::kCookedVersion);
     EXPECT_EQ(scene.skins.count, 1u);
     EXPECT_EQ(scene.clips.count, 1u);
     EXPECT_EQ(scene.meshes.count, 1u);

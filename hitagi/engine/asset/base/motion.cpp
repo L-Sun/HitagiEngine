@@ -140,7 +140,7 @@ MotionDefinition::MotionDefinition(std::pmr::vector<MotionState>      states,
 
     for (const auto& edge : m_Transitions) {
         const auto to_index = FindStateIndex(edge.to);
-        if (!to_index) throw std::invalid_argument(std::format("Unknown motion state: {}", edge.to));
+        if (!to_index) throw std::invalid_argument("Unknown motion state: " + std::string(edge.to));
         if (!std::isfinite(edge.blend) || edge.blend < 0)
             throw std::invalid_argument("Invalid motion transition");
         if (edge.from.empty()) {
@@ -148,7 +148,7 @@ MotionDefinition::MotionDefinition(std::pmr::vector<MotionState>      states,
                 throw std::invalid_argument("Invalid motion transition");
         } else {
             const auto from_index = FindStateIndex(edge.from);
-            if (!from_index) throw std::invalid_argument(std::format("Unknown motion state: {}", edge.from));
+            if (!from_index) throw std::invalid_argument("Unknown motion state: " + std::string(edge.from));
             if (!m_StateTransitions.emplace(TransitionKey(*from_index, *to_index), edge.blend).second)
                 throw std::invalid_argument("Invalid motion transition");
         }

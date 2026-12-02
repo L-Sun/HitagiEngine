@@ -18,7 +18,7 @@ import math;
 export namespace hitagi::asset {
 
 inline constexpr std::array<char, 4> kCookedMagic{'H', 'T', 'G', 'C'};
-inline constexpr std::uint32_t       kCookedVersion         = 9;
+inline constexpr std::uint32_t       kCookedVersion         = 10;
 inline constexpr std::uint32_t       kCookedInvalidIndex    = 0xFFFF'FFFFu;
 inline constexpr std::size_t         kCookedBlobAlignment   = 16;
 inline constexpr std::size_t         kCookedRecordAlignment = 8;
@@ -193,7 +193,10 @@ struct MeshRecord {
     StringRef     index_type{};  // asset::IndexType name
     std::uint64_t index_count = 0;
     BufferView    indices{};
-    ArrayRef      sub_meshes{};  // -> SubMeshRecord[]
+    ArrayRef      sub_meshes{};          // -> SubMeshRecord[]
+    ArrayRef      blend_shape_names{};   // -> StringRef[] (empty when no blend shapes)
+    BufferView    blend_shape_ranges{};  // -> BlendShapeVertexRange[vertex_count]
+    BufferView    blend_shape_deltas{};  // -> BlendShapeDelta[]
 };
 
 // --- scene records ----------------------------------------------------------
@@ -338,7 +341,7 @@ static_assert(sizeof(PassRecord) == 352);
 static_assert(sizeof(MaterialRecord) == 40);
 static_assert(sizeof(VertexAttributeRecord) == 24);
 static_assert(sizeof(SubMeshRecord) == 32);
-static_assert(sizeof(MeshRecord) == 80);
+static_assert(sizeof(MeshRecord) == 128);
 static_assert(sizeof(MeshInstanceRecord) == 24);
 static_assert(sizeof(CameraRecord) == 20);
 static_assert(sizeof(LightRecord) == 40);
