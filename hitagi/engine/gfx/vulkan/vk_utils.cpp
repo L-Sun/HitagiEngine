@@ -1,5 +1,7 @@
 export module gfx.vulkan:utils;
-#if !defined(__ANDROID__)
+#if defined(__ANDROID__)
+import interop.android;
+#else
 import interop.sdl;
 #endif
 import interop.fmt;
@@ -25,6 +27,23 @@ auto custom_vk_allocation_fn(void* p_this, std::size_t size, std::size_t alignme
 auto custom_vk_reallocation_fn(void* p_this, void* origin_ptr, std::size_t new_size, std::size_t alignment, vk::SystemAllocationScope) -> void*;
 auto custom_vk_free_fn(void* p_this, void* ptr) -> void;
 auto custom_debug_message_fn(vk::DebugUtilsMessageSeverityFlagBitsEXT _severity, vk::DebugUtilsMessageTypeFlagsEXT _type, vk::DebugUtilsMessengerCallbackDataEXT const* p_data, void* p_logger) -> VkBool32;
+
+auto create_initial_vulkan_context() -> vk::raii::Context;
+auto create_vulkan_instance(const vk::raii::Context& context, const vk::AllocationCallbacks& allocator, spdlog::logger& logger) -> std::unique_ptr<vk::raii::Instance>;
+#ifdef HITAGI_DEBUG
+auto create_vulkan_debug_messenger(const vk::raii::Instance& instance, const vk::AllocationCallbacks& allocator, spdlog::logger& logger) -> std::unique_ptr<vk::raii::DebugUtilsMessengerEXT>;
+#endif
+auto enumerate_suitable_physical_devices(const vk::raii::Instance& instance, spdlog::logger& logger) -> std::pair<vk::raii::PhysicalDevices, bool>;
+#ifdef __ANDROID__
+auto has_custom_adreno_vulkan_driver() -> bool;
+auto create_custom_adreno_vulkan_context() -> std::optional<vk::raii::Context>;
+#endif
+
+inline auto is_adreno_physical_device(const vk::raii::PhysicalDevice& device) -> bool {
+    const auto             props = device.getProperties();
+    const std::string_view name(props.deviceName.data());
+    return props.vendorID == 0x5143u || name.find("Adreno") != std::string_view::npos;
+}
 
 inline auto compute_physical_device_score(const vk::raii::PhysicalDevice& device) noexcept {
     int score = 0;
@@ -1158,5 +1177,95 @@ auto custom_debug_message_fn(vk::DebugUtilsMessageSeverityFlagBitsEXT severity, 
     }
     return error;
 }
+
+auto create_initial_vulkan_context() -> vk::raii::Context {
+#ifdef __ANDROID__
+    const auto system_vk = interop::load_system_vulkan_library();
+    if (!system_vk.get_proc_addr) {
+        throw std::runtime_error("Failed to load Android system libvulkan.so");
+    }
+    return vk::raii::Context{system_vk.get_proc_addr};
+#else
+    return vk::raii::Context{};
+#endif
+}
+
+auto create_vulkan_instance(const vk::raii::Context& context, const vk::AllocationCallbacks& allocator, spdlog::logger& logger) -> std::unique_ptr<vk::raii::Instance> {
+    logger.trace("Create Vulkan Instance...");
+    const vk::ApplicationInfo app_info{
+        .pApplicationName   = "Hitagi",
+        .applicationVersion = vk::makeVersion(0, 0, 1),
+        .pEngineName        = "Hitagi",
+        .engineVersion      = vk::makeVersion(0, 0, 1),
+        .apiVersion         = context.enumerateInstanceVersion(),
+    };
+    logger.trace("Vulkan API Version: {}.{}.{}",
+                 vk::versionMajor(app_info.apiVersion),
+                 vk::versionMinor(app_info.apiVersion),
+                 vk::versionPatch(app_info.apiVersion));
+
+    const auto instance_extensions = get_instance_extensions();
+    return std::make_unique<vk::raii::Instance>(
+        context,
+        vk::InstanceCreateInfo{
+            .pApplicationInfo        = &app_info,
+            .enabledExtensionCount   = static_cast<std::uint32_t>(instance_extensions.size()),
+            .ppEnabledExtensionNames = instance_extensions.data(),
+        },
+        allocator);
+}
+
+#ifdef HITAGI_DEBUG
+auto create_vulkan_debug_messenger(const vk::raii::Instance& instance, const vk::AllocationCallbacks& allocator, spdlog::logger& logger) -> std::unique_ptr<vk::raii::DebugUtilsMessengerEXT> {
+    logger.trace("Enable validation message logger...");
+    return std::make_unique<vk::raii::DebugUtilsMessengerEXT>(
+        instance,
+        vk::DebugUtilsMessengerCreateInfoEXT{
+            .messageSeverity =
+                vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning |
+                vk::DebugUtilsMessageSeverityFlagBitsEXT::eError,
+            .messageType =
+                vk::DebugUtilsMessageTypeFlagBitsEXT::eGeneral |
+                vk::DebugUtilsMessageTypeFlagBitsEXT::ePerformance |
+                vk::DebugUtilsMessageTypeFlagBitsEXT::eValidation,
+            .pfnUserCallback = custom_debug_message_fn,
+            .pUserData       = &logger,
+        },
+        allocator);
+}
+#endif
+
+auto enumerate_suitable_physical_devices(const vk::raii::Instance& instance, spdlog::logger& logger) -> std::pair<vk::raii::PhysicalDevices, bool> {
+    auto physical_devices = instance.enumeratePhysicalDevices();
+    logger.trace("Found {} Vulkan physical devices", physical_devices.size());
+    bool saw_adreno = false;
+    for (const auto& device : physical_devices) {
+        const auto props = device.getProperties();
+        logger.trace("\t - {} (Vulkan {}.{}.{})",
+                     props.deviceName.data(),
+                     vk::versionMajor(props.apiVersion),
+                     vk::versionMinor(props.apiVersion),
+                     vk::versionPatch(props.apiVersion));
+        if (is_adreno_physical_device(device)) {
+            saw_adreno = true;
+        }
+    }
+    std::erase_if(physical_devices, [](const auto& device) { return !is_physical_suitable(device); });
+    return {std::move(physical_devices), saw_adreno};
+}
+
+#ifdef __ANDROID__
+auto has_custom_adreno_vulkan_driver() -> bool {
+    return !interop::android::GetCachedAndroidNativeLibraryDir().empty();
+}
+
+auto create_custom_adreno_vulkan_context() -> std::optional<vk::raii::Context> {
+    const auto native_lib_dir = interop::android::GetCachedAndroidNativeLibraryDir();
+    if (native_lib_dir.empty()) return std::nullopt;
+    const auto custom_vk = interop::load_custom_adreno_vulkan_library(native_lib_dir.c_str(), native_lib_dir.c_str());
+    if (!custom_vk.get_proc_addr) return std::nullopt;
+    return vk::raii::Context{custom_vk.get_proc_addr};
+}
+#endif
 
 }  // namespace hitagi::gfx

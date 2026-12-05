@@ -5,6 +5,9 @@ end
 
 if is_plat("android") then
     -- Android builds link third-party runtime libraries statically into the single NativeActivity .so.
+    if is_arch("arm64-v8a") then
+        add_requires("adrenotools")
+    end
     add_requires("freetype", {configs = {shared = false}})
     add_requires("taskflow v4.1.0", {configs = {modules = true}})
     add_requires("libpng", "libjpeg-turbo", {configs = {shared = false}})
@@ -60,9 +63,12 @@ target("hitagi_interop")
     set_kind("static")
     if is_plat("android") then
         add_files("fmt.cppm", "spdlog.cppm", "vulkan.cppm", "magic_enum.cppm", "vma.cppm", "tracy.cppm", "tracy_vulkan.cppm", {public = true})
-        add_files("vma.cpp")
+        add_files("vma.cpp", "android.cpp", "android_vulkan_loader.cpp")
         add_files("taskflow.cppm", "android.cppm", "jolt.cppm", "png.cppm", "jpeg.cppm", "freetype.cppm", {public = true})
         add_packages("taskflow", "joltphysics", "libpng", "libjpeg-turbo", "freetype", {public = true})
+        if is_arch("arm64-v8a") then
+            add_packages("adrenotools", {public = true})
+        end
         add_includedirs("..", {public = true})
         add_packages("magic_enum", "fmt", "spdlog", "vulkan-memory-allocator", {public = true})
         if has_config("profile") then
@@ -70,7 +76,7 @@ target("hitagi_interop")
         else
             add_packages("tracy", {public = true, links = {}})
         end
-        add_defines("VULKAN_HPP_NO_CONSTRUCTORS", "VULKAN_HPP_COMPILE_WARNING", "VULKAN_HPP_CXX_MODULE_EXPERIMENTAL_WARNING", "VK_USE_PLATFORM_ANDROID_KHR", {public = true})
+        add_defines("VULKAN_HPP_NO_CONSTRUCTORS", "VULKAN_HPP_COMPILE_WARNING", "VULKAN_HPP_CXX_MODULE_EXPERIMENTAL_WARNING", "VULKAN_HPP_ENABLE_DYNAMIC_LOADER_TOOL=0", "VK_USE_PLATFORM_ANDROID_KHR", {public = true})
         on_load(function (target)
             local vk_inc = get_config("android_vulkan_headers") or "F:/SDKs/Android/vulkan-headers/include"
             local vk_mod = path.join(vk_inc, "vulkan", "vulkan.cppm")

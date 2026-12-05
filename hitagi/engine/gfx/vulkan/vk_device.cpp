@@ -87,65 +87,35 @@ VulkanDevice::VulkanDevice(std::string_view name)
           .pfnAllocation   = custom_vk_allocation_fn,
           .pfnReallocation = custom_vk_reallocation_fn,
           .pfnFree         = custom_vk_free_fn,
-      }
-
-{
-    m_Logger->trace("Create Vulkan Instance...");
-    {
-        const vk::ApplicationInfo app_info{
-            .pApplicationName   = "Hitagi",
-            .applicationVersion = vk::makeVersion(0, 0, 1),
-            .pEngineName        = "Hitagi",
-            .engineVersion      = vk::makeVersion(0, 0, 1),
-            .apiVersion         = m_Context.enumerateInstanceVersion(),
-        };
-        m_Logger->trace("Vulkan API Version: {}.{}.{}",
-                        vk::versionMajor(app_info.apiVersion),
-                        vk::versionMinor(app_info.apiVersion),
-                        vk::versionPatch(app_info.apiVersion));
-
-        const auto instance_extensions = get_instance_extensions();
-
-        m_Instance = std::make_unique<vk::raii::Instance>(
-            m_Context,
-            vk::InstanceCreateInfo{
-                .pApplicationInfo        = &app_info,
-                .enabledExtensionCount   = static_cast<std::uint32_t>(instance_extensions.size()),
-                .ppEnabledExtensionNames = instance_extensions.data(),
-            },
-            GetCustomAllocator());
-    }
-
+      },
+      m_Context(create_initial_vulkan_context()) {
+    m_Instance = create_vulkan_instance(m_Context, GetCustomAllocator(), *m_Logger);
 #ifdef HITAGI_DEBUG
-    m_Logger->trace("Enable validation message logger...");
-    {
-        m_DebugUtilsMessenger = std::make_unique<vk::raii::DebugUtilsMessengerEXT>(
-            *m_Instance,
-            vk::DebugUtilsMessengerCreateInfoEXT{
-                .messageSeverity =
-                    vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning |
-                    vk::DebugUtilsMessageSeverityFlagBitsEXT::eError,
-
-                .messageType =
-                    vk::DebugUtilsMessageTypeFlagBitsEXT::eGeneral |
-                    vk::DebugUtilsMessageTypeFlagBitsEXT::ePerformance |
-                    vk::DebugUtilsMessageTypeFlagBitsEXT::eValidation,
-                .pfnUserCallback = custom_debug_message_fn,
-                .pUserData       = m_Logger.get(),
-            },
-            GetCustomAllocator());
-    }
+    m_DebugUtilsMessenger = create_vulkan_debug_messenger(*m_Instance, GetCustomAllocator(), *m_Logger);
 #endif
 
     m_Logger->trace("Pick GPU...");
     {
-        auto physical_devices = m_Instance->enumeratePhysicalDevices();
-        m_Logger->trace("Found {} Vulkan physical devices", physical_devices.size());
-        for (const auto& device : physical_devices) {
-            m_Logger->trace("\t - {}", device.getProperties().deviceName.data());
-        }
+        auto [physical_devices, saw_adreno] = enumerate_suitable_physical_devices(*m_Instance, *m_Logger);
 
-        std::erase_if(physical_devices, [](const auto& device) { return !is_physical_suitable(device); });
+#ifdef __ANDROID__
+        if (physical_devices.empty() && saw_adreno && has_custom_adreno_vulkan_driver()) {
+            m_Logger->warn("Stock Adreno Vulkan driver lacks required Vulkan 1.3 features; trying user-space Turnip via libadrenotools...");
+#ifdef HITAGI_DEBUG
+            m_DebugUtilsMessenger.reset();
+#endif
+            m_Instance.reset();
+            if (auto custom_context = create_custom_adreno_vulkan_context()) {
+                m_Context  = std::move(*custom_context);
+                m_Instance = create_vulkan_instance(m_Context, GetCustomAllocator(), *m_Logger);
+#ifdef HITAGI_DEBUG
+                m_DebugUtilsMessenger = create_vulkan_debug_messenger(*m_Instance, GetCustomAllocator(), *m_Logger);
+#endif
+                std::tie(physical_devices, std::ignore) = enumerate_suitable_physical_devices(*m_Instance, *m_Logger);
+            }
+        }
+#endif
+
         std::ranges::sort(physical_devices, std::ranges::greater(), compute_physical_device_score);
         if (physical_devices.empty()) {
             throw std::runtime_error("No suitable Vulkan device: requires bindless features, shader draw parameters and queues (KosmicKrisp only on Apple)");
@@ -156,9 +126,12 @@ VulkanDevice::VulkanDevice(std::string_view name)
             .offset_alignment = std::max(std::uint64_t{4}, properties.limits.minStorageBufferOffsetAlignment),
             .size_alignment   = 4,
         };
-        m_Logger->trace(
-            "Pick physical device: {}",
-            fmt::styled(properties.deviceName.data(), fmt::fg(fmt::color::green)));
+        m_Logger->info(
+            "Pick physical device: {} (Vulkan {}.{}.{})",
+            fmt::styled(properties.deviceName.data(), fmt::fg(fmt::color::green)),
+            vk::versionMajor(properties.apiVersion),
+            vk::versionMinor(properties.apiVersion),
+            vk::versionPatch(properties.apiVersion));
     }
 
     m_Logger->trace("Create logical device...");

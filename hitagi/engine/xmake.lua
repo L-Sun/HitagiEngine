@@ -39,7 +39,7 @@ target("engine")
 
     if is_plat("android") then
         remove_files("platform/win32_platform_host.cpp", "platform/sdl_platform_host.cpp")
-        add_syslinks("android", "log", "vulkan", "aaudio", {public = true})
+        add_syslinks("android", "log", "dl", "aaudio", {public = true})
     elseif not is_plat("windows") then
         remove_files("platform/android_platform_host.cpp")
     end
