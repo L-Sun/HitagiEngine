@@ -1,5 +1,6 @@
 export module gui:text_edit;
 import std;
+import utils;
 import hid;
 
 export namespace hitagi::gui {
@@ -136,56 +137,16 @@ public:
         return result;
     }
     static auto Utf16ToUtf8Offset(std::string_view utf8, std::uint32_t utf16_units) -> std::size_t {
-        std::size_t   pos   = 0;
-        std::uint32_t units = 0;
-        while (pos < utf8.size() && units < utf16_units) {
-            const auto        next = Next(utf8, pos);
-            const std::size_t len  = next - pos;
-            units += (len >= 4) ? 2u : 1u;
-            pos = next;
-        }
-        return pos;
+        return utils::utf16_offset_to_utf8(utf8, utf16_units);
     }
     static auto Previous(std::string_view text, std::size_t position) -> std::size_t {
-        if (!position) return 0;
-        --position;
-        while (position && (static_cast<unsigned char>(text[position]) & 0xc0) == 0x80) --position;
-        return position;
+        return utils::prev_utf8_char(text, position);
     }
     static auto Next(std::string_view text, std::size_t position) -> std::size_t {
-        if (position >= text.size()) return text.size();
-        ++position;
-        while (position < text.size() && (static_cast<unsigned char>(text[position]) & 0xc0) == 0x80) ++position;
-        return position;
+        return utils::next_utf8_char(text, position);
     }
     static auto Utf8(std::u16string_view text) -> std::pmr::string {
-        std::pmr::string result;
-        for (std::size_t i = 0; i < text.size(); ++i) {
-            std::uint32_t cp = text[i];
-            if (cp >= 0xd800 && cp <= 0xdbff) {
-                if (i + 1 < text.size() && text[i + 1] >= 0xdc00 && text[i + 1] <= 0xdfff)
-                    cp = 0x10000 + ((cp - 0xd800) << 10) + (text[++i] - 0xdc00);
-                else
-                    cp = 0xfffd;
-            } else if (cp >= 0xdc00 && cp <= 0xdfff)
-                cp = 0xfffd;
-            if (cp < 0x80)
-                result += static_cast<char>(cp);
-            else if (cp < 0x800) {
-                result += static_cast<char>(0xc0 | (cp >> 6));
-                result += static_cast<char>(0x80 | (cp & 63));
-            } else if (cp < 0x10000) {
-                result += static_cast<char>(0xe0 | (cp >> 12));
-                result += static_cast<char>(0x80 | ((cp >> 6) & 63));
-                result += static_cast<char>(0x80 | (cp & 63));
-            } else {
-                result += static_cast<char>(0xf0 | (cp >> 18));
-                result += static_cast<char>(0x80 | ((cp >> 12) & 63));
-                result += static_cast<char>(0x80 | ((cp >> 6) & 63));
-                result += static_cast<char>(0x80 | (cp & 63));
-            }
-        }
-        return result;
+        return utils::utf16_to_utf8(text);
     }
 
 private:

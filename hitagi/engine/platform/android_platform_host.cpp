@@ -15,28 +15,43 @@ namespace ad = hitagi::interop::android;
 
 namespace android_detail {
 
+void ExtractAssetFile(ad::AAssetManager* mgr, const std::string& rel_path, const std::filesystem::path& dst_path, bool force_overwrite) {
+    std::error_code ec;
+    std::filesystem::create_directories(dst_path.parent_path(), ec);
+    ad::AAsset* asset = ad::AAssetManager_open(mgr, rel_path.c_str(), ad::kAssetModeStreaming);
+    if (!asset) return;
+    const auto len = ad::AAsset_getLength64(asset);
+    if (len >= 0 &&
+        (force_overwrite || !std::filesystem::exists(dst_path, ec) ||
+         static_cast<std::int64_t>(std::filesystem::file_size(dst_path, ec)) != len)) {
+        std::ofstream           out(dst_path, std::ios::binary | std::ios::trunc);
+        std::array<char, 65536> buf{};
+        while (true) {
+            const int n = ad::AAsset_read(asset, buf.data(), buf.size());
+            if (n <= 0) break;
+            out.write(buf.data(), n);
+        }
+    }
+    ad::AAsset_close(asset);
+}
+
+auto ReadAssetText(ad::AAssetManager* mgr, const char* rel_path) -> std::optional<std::string> {
+    ad::AAsset* asset = ad::AAssetManager_open(mgr, rel_path, ad::kAssetModeBuffer);
+    if (!asset) return std::nullopt;
+    const auto  len = ad::AAsset_getLength64(asset);
+    std::string text(static_cast<std::size_t>(std::max<std::int64_t>(0, len)), '\0');
+    if (len > 0) ad::AAsset_read(asset, text.data(), text.size());
+    ad::AAsset_close(asset);
+    return text;
+}
+
 void ExtractAssetDir(ad::AAssetManager* mgr, const std::string& rel_dir, const std::filesystem::path& dst_root) {
     if (!mgr) return;
     ad::AAssetDir* dir = ad::AAssetManager_openDir(mgr, rel_dir.c_str());
     if (!dir) return;
     while (const char* name = ad::AAssetDir_getNextFileName(dir)) {
-        const std::string           rel_path = rel_dir.empty() ? std::string(name) : (rel_dir + "/" + name);
-        const std::filesystem::path dst_path = dst_root / rel_path;
-        std::error_code             ec;
-        std::filesystem::create_directories(dst_path.parent_path(), ec);
-        if (ad::AAsset* asset = ad::AAssetManager_open(mgr, rel_path.c_str(), ad::kAssetModeStreaming)) {
-            const auto len = ad::AAsset_getLength64(asset);
-            if (len >= 0 && (!std::filesystem::exists(dst_path, ec) || static_cast<std::int64_t>(std::filesystem::file_size(dst_path, ec)) != len)) {
-                std::ofstream out(dst_path, std::ios::binary | std::ios::trunc);
-                std::array<char, 65536> buf{};
-                while (true) {
-                    const int n = ad::AAsset_read(asset, buf.data(), buf.size());
-                    if (n <= 0) break;
-                    out.write(buf.data(), n);
-                }
-            }
-            ad::AAsset_close(asset);
-        }
+        const std::string rel_path = rel_dir.empty() ? std::string(name) : (rel_dir + "/" + name);
+        ExtractAssetFile(mgr, rel_path, dst_root / rel_path, false);
     }
     ad::AAssetDir_close(dir);
 }
@@ -48,127 +63,38 @@ void SyncApkAssetsToInternalStorage(ad::android_app* app) {
     std::filesystem::create_directories(root, ec);
 
     // Check content-hashed asset_stamp.txt so APK upgrades always overwrite updated files
-    // even when their byte size is unchanged (e.g. fixed-size .hrig rigs, shaders, server.txt).
-    auto*       mgr = app->activity->assetManager;
-    std::string apk_stamp;
-    if (ad::AAsset* sf = ad::AAssetManager_open(mgr, "asset_stamp.txt", ad::kAssetModeBuffer)) {
-        const auto slen = ad::AAsset_getLength64(sf);
-        if (slen > 0) {
-            apk_stamp.resize(static_cast<std::size_t>(slen));
-            ad::AAsset_read(sf, apk_stamp.data(), apk_stamp.size());
-        }
-        ad::AAsset_close(sf);
-    }
-    const auto stamp_path = root / "asset_stamp.txt";
-    bool       stamp_match = false;
+    // even when their byte size is unchanged (e.g. fixed-size .hrig rigs, shaders).
+    auto*       mgr        = app->activity->assetManager;
+    const auto  apk_stamp  = ReadAssetText(mgr, "asset_stamp.txt").value_or(std::string{});
+    const auto  stamp_path = root / "asset_stamp.txt";
+    bool        stamp_match = false;
     if (!apk_stamp.empty() && std::filesystem::is_regular_file(stamp_path, ec)) {
         std::ifstream existing(stamp_path, std::ios::binary);
         std::string   disk_stamp((std::istreambuf_iterator<char>(existing)), std::istreambuf_iterator<char>());
         stamp_match = (disk_stamp == apk_stamp);
     }
 
-    // Extract standard Hitagi asset directories listed in manifest.txt (or known subdirectories).
-    if (ad::AAsset* manifest = ad::AAssetManager_open(mgr, "asset_manifest.txt", ad::kAssetModeBuffer)) {
-        const auto len = ad::AAsset_getLength64(manifest);
-        std::string txt(static_cast<std::size_t>(std::max<std::int64_t>(0, len)), '\0');
-        if (len > 0) ad::AAsset_read(manifest, txt.data(), txt.size());
-        ad::AAsset_close(manifest);
-
+    if (const auto manifest = ReadAssetText(mgr, "asset_manifest.txt")) {
         const bool force_overwrite = !stamp_match;
         if (force_overwrite) std::filesystem::remove(stamp_path, ec);
 
-        std::istringstream iss(txt);
+        std::istringstream iss(*manifest);
         std::string        line;
         while (std::getline(iss, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
-            const std::filesystem::path dst_path = root / line;
-            std::filesystem::create_directories(dst_path.parent_path(), ec);
-            if (ad::AAsset* asset = ad::AAssetManager_open(mgr, line.c_str(), ad::kAssetModeStreaming)) {
-                const auto flen = ad::AAsset_getLength64(asset);
-                if (flen >= 0 && (force_overwrite || !std::filesystem::exists(dst_path, ec) || static_cast<std::int64_t>(std::filesystem::file_size(dst_path, ec)) != flen)) {
-                    std::ofstream out(dst_path, std::ios::binary | std::ios::trunc);
-                    std::array<char, 65536> buf{};
-                    while (true) {
-                        const int n = ad::AAsset_read(asset, buf.data(), buf.size());
-                        if (n <= 0) break;
-                        out.write(buf.data(), n);
-                    }
-                }
-                ad::AAsset_close(asset);
-            }
+            ExtractAssetFile(mgr, line, root / line, force_overwrite);
         }
         if (!apk_stamp.empty() && force_overwrite) {
             std::ofstream out(stamp_path, std::ios::binary | std::ios::trunc);
             out.write(apk_stamp.data(), static_cast<std::streamsize>(apk_stamp.size()));
         }
     } else {
-        for (const char* sub : {"assets/fonts", "assets/shaders/precompiled", "assets/miku", "assets/miku/textures"})
+        for (const char* sub : {"assets/fonts", "assets/shaders/precompiled"}) {
             ExtractAssetDir(mgr, sub, root);
+        }
     }
     std::filesystem::current_path(root, ec);
-}
-
-auto Utf8ToUtf16(std::string_view utf8) -> std::u16string {
-    std::u16string out;
-    out.reserve(utf8.size());
-    std::size_t i = 0;
-    while (i < utf8.size()) {
-        const unsigned char c0 = static_cast<unsigned char>(utf8[i]);
-        std::uint32_t       cp = 0xFFFDu;
-        if (c0 < 0x80) {
-            cp = c0;
-            ++i;
-        } else if ((c0 & 0xE0) == 0xC0 && i + 1 < utf8.size()) {
-            cp = ((c0 & 0x1Fu) << 6) | (static_cast<unsigned char>(utf8[i + 1]) & 0x3Fu);
-            i += 2;
-        } else if ((c0 & 0xF0) == 0xE0 && i + 2 < utf8.size()) {
-            cp = ((c0 & 0x0Fu) << 12) | ((static_cast<unsigned char>(utf8[i + 1]) & 0x3Fu) << 6) |
-                 (static_cast<unsigned char>(utf8[i + 2]) & 0x3Fu);
-            i += 3;
-        } else if ((c0 & 0xF8) == 0xF0 && i + 3 < utf8.size()) {
-            cp = ((c0 & 0x07u) << 18) | ((static_cast<unsigned char>(utf8[i + 1]) & 0x3Fu) << 12) |
-                 ((static_cast<unsigned char>(utf8[i + 2]) & 0x3Fu) << 6) |
-                 (static_cast<unsigned char>(utf8[i + 3]) & 0x3Fu);
-            i += 4;
-        } else {
-            ++i;
-        }
-        if (cp <= 0xFFFFu) {
-            out.push_back(static_cast<char16_t>(cp));
-        } else if (cp <= 0x10FFFFu) {
-            cp -= 0x10000u;
-            out.push_back(static_cast<char16_t>(0xD800u | (cp >> 10)));
-            out.push_back(static_cast<char16_t>(0xDC00u | (cp & 0x3FFu)));
-        }
-    }
-    return out;
-}
-
-auto Utf8ByteOffsetToUtf16(std::string_view utf8, std::size_t byte_offset) -> std::int32_t {
-    const std::size_t limit = std::min(byte_offset, utf8.size());
-    std::int32_t      units = 0;
-    std::size_t       i     = 0;
-    while (i < limit) {
-        const unsigned char c0 = static_cast<unsigned char>(utf8[i]);
-        if (c0 < 0x80) {
-            ++i;
-            units += 1;
-        } else if ((c0 & 0xE0) == 0xC0) {
-            i += 2;
-            units += 1;
-        } else if ((c0 & 0xF0) == 0xE0) {
-            i += 3;
-            units += 1;
-        } else if ((c0 & 0xF8) == 0xF0) {
-            i += 4;
-            units += 2;
-        } else {
-            ++i;
-            units += 1;
-        }
-    }
-    return units;
 }
 
 }  // namespace android_detail
@@ -192,10 +118,10 @@ public:
     void SyncTextInputState(std::string_view text, std::size_t cursor_utf8, std::size_t anchor_utf8,
                             bool composing, std::size_t composing_start_utf8, std::size_t composing_end_utf8) final {
         if (!m_App || !m_App->activity || m_Input->GetTextInputSession() == 0) return;
-        const auto sel_start  = android_detail::Utf8ByteOffsetToUtf16(text, anchor_utf8);
-        const auto sel_end    = android_detail::Utf8ByteOffsetToUtf16(text, cursor_utf8);
-        const auto comp_start = composing ? android_detail::Utf8ByteOffsetToUtf16(text, composing_start_utf8) : -1;
-        const auto comp_end   = composing ? android_detail::Utf8ByteOffsetToUtf16(text, composing_end_utf8) : -1;
+        const auto sel_start  = utils::utf8_byte_offset_to_utf16(text, anchor_utf8);
+        const auto sel_end    = utils::utf8_byte_offset_to_utf16(text, cursor_utf8);
+        const auto comp_start = composing ? utils::utf8_byte_offset_to_utf16(text, composing_start_utf8) : -1;
+        const auto comp_end   = composing ? utils::utf8_byte_offset_to_utf16(text, composing_end_utf8) : -1;
         if (m_HasImeSyncSnapshot && m_LastImeText == text && m_LastImeSelStart == sel_start &&
             m_LastImeSelEnd == sel_end && m_LastImeCompStart == comp_start && m_LastImeCompEnd == comp_end) {
             return;
@@ -271,7 +197,10 @@ AndroidPlatformHost::AndroidPlatformHost(PlatformConfig config)
     if (!m_App) throw std::runtime_error("AndroidPlatformHost requires PlatformHost::SetAndroidApp(app) before Create");
 
     android_detail::SyncApkAssetsToInternalStorage(m_App);
-    if (m_App->activity) ad::InitAndroidIme(m_App->activity);
+    if (m_App->activity) {
+        ad::InitAndroidIme(m_App->activity);
+        ad::SetAndroidNativeLibraryDir(ad::GetAndroidNativeLibraryDir(m_App->activity));
+    }
 
     m_App->userData     = this;
     m_App->onAppCmd     = &AndroidPlatformHost::HandleAppCmd;
@@ -523,13 +452,13 @@ void AndroidPlatformHost::PollEvents() {
                 break;
             case ad::AndroidImeEvent::Kind::Update:
                 te.kind  = hid::TextInputEvent::Kind::Update;
-                te.text  = android_detail::Utf8ToUtf16(ev.utf8);
+                te.text  = utils::utf8_to_utf16(ev.utf8);
                 te.caret = std::min<std::uint32_t>(ev.caret, static_cast<std::uint32_t>(te.text.size()));
                 m_Input->PushTextInput(std::move(te));
                 break;
             case ad::AndroidImeEvent::Kind::Commit:
                 te.kind = hid::TextInputEvent::Kind::Commit;
-                te.text = android_detail::Utf8ToUtf16(ev.utf8);
+                te.text = utils::utf8_to_utf16(ev.utf8);
                 m_Input->PushTextInput(std::move(te));
                 break;
             case ad::AndroidImeEvent::Kind::End:

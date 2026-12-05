@@ -1,5 +1,6 @@
 export module gui:glyph_atlas;
 import std;
+import utils;
 import core;
 import math;
 import :primitive;
@@ -102,27 +103,6 @@ auto FontSize(float size) -> float {
     if (!std::isfinite(size) || size <= 0 || size > 65535)
         throw std::invalid_argument("Font size must be finite and in (0, 65535]");
     return std::max(1.0f / 64, std::round(size * 64) / 64);
-}
-
-// Invalid UTF-8 consumes one byte and produces a replacement box. Reject
-// overlong encodings, UTF-16 surrogates, truncation and values above U+10FFFF.
-auto DecodeUiUtf8(std::string_view text, std::size_t& offset) -> char32_t {
-    const auto first = static_cast<unsigned char>(text[offset++]);
-    if (first < 0x80) return first;
-    unsigned count = first >= 0xC2 && first <= 0xDF ? 1 : first >= 0xE0 && first <= 0xEF ? 2
-                                                      : first >= 0xF0 && first <= 0xF4   ? 3
-                                                                                         : 0;
-    if (!count || offset + count > text.size()) return U'\uFFFD';
-    char32_t cp = first & (0x7F >> count);
-    for (unsigned i = 0; i < count; ++i) {
-        const auto c = static_cast<unsigned char>(text[offset + i]);
-        if ((c & 0xC0) != 0x80) return U'\uFFFD';
-        cp = (cp << 6) | (c & 0x3F);
-    }
-    if ((count == 1 && cp < 0x80) || (count == 2 && cp < 0x800) ||
-        (count == 3 && cp < 0x10000) || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return U'\uFFFD';
-    offset += count;
-    return cp;
 }
 
 auto BuiltinRows(char32_t cp) -> std::array<std::uint8_t, 7> {
@@ -234,7 +214,7 @@ auto GlyphAtlas::MeasureText(std::string_view utf8, float font_size) const -> ma
     float    x = 0, width = 0, height = line;
     char32_t previous = 0;
     for (std::size_t offset = 0; offset < utf8.size();) {
-        const auto cp = DecodeUiUtf8(utf8, offset);
+        const auto cp = utils::decode_utf8(utf8, offset);
         if (cp == U'\r') continue;
         if (cp == U'\n') {
             width = std::max(width, x);
@@ -255,7 +235,7 @@ void GlyphAtlas::EmitText(UiDrawData& out, std::string_view utf8, math::vec2f po
     math::vec2f pen      = {pos.x, pos.y + m_Rasterizer->Metrics(size).ascent};
     char32_t    previous = 0;
     for (std::size_t offset = 0; offset < utf8.size();) {
-        const auto cp = DecodeUiUtf8(utf8, offset);
+        const auto cp = utils::decode_utf8(utf8, offset);
         if (cp == U'\r') continue;
         if (cp == U'\n') {
             pen.x = pos.x;
