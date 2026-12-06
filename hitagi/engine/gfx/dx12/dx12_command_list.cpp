@@ -493,6 +493,9 @@ void DX12GraphicsCommandList::SetPipeline(const RenderPipeline& pipeline) {
     auto& dx12_pipeline = static_cast<const DX12RenderPipeline&>(pipeline);
     storage_entry->list->SetPipelineState(dx12_pipeline.pipeline.Get());
     storage_entry->list->IASetPrimitiveTopology(to_d3d_primitive_topology(dx12_pipeline.GetDesc().assembly_state.primitive));
+    if (dx12_pipeline.GetDesc().depth_stencil_state.stencil_test_enable) {
+        storage_entry->list->OMSetStencilRef(dx12_pipeline.GetDesc().depth_stencil_state.front.reference);
+    }
 }
 
 void DX12GraphicsCommandList::SetViewPort(const ViewPort& view_port) {

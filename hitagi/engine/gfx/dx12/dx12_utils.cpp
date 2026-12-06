@@ -762,12 +762,14 @@ inline constexpr auto to_d3d_stencil_op_state(StencilOpState state) noexcept {
 
 inline constexpr auto to_d3d_depth_stencil_state(DepthStencilState state) noexcept {
     return D3D12_DEPTH_STENCIL_DESC{
-        .DepthEnable    = state.depth_test_enable,
-        .DepthWriteMask = state.depth_write_enable ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO,
-        .DepthFunc      = to_d3d_compare_function(state.depth_compare_op),
-        .StencilEnable  = state.stencil_test_enable,
-        .FrontFace      = to_d3d_stencil_op_state(state.front),
-        .BackFace       = to_d3d_stencil_op_state(state.back),
+        .DepthEnable      = state.depth_test_enable,
+        .DepthWriteMask   = state.depth_write_enable ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO,
+        .DepthFunc        = to_d3d_compare_function(state.depth_compare_op),
+        .StencilEnable    = state.stencil_test_enable,
+        .StencilReadMask  = static_cast<std::uint8_t>(state.front.compare_mask & 0xFFu),
+        .StencilWriteMask = static_cast<std::uint8_t>(state.front.write_mask & 0xFFu),
+        .FrontFace        = to_d3d_stencil_op_state(state.front),
+        .BackFace         = to_d3d_stencil_op_state(state.back),
     };
 }
 
