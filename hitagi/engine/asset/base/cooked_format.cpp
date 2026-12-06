@@ -18,7 +18,7 @@ import math;
 export namespace hitagi::asset {
 
 inline constexpr std::array<char, 4> kCookedMagic{'H', 'T', 'G', 'C'};
-inline constexpr std::uint32_t       kCookedVersion         = 10;
+inline constexpr std::uint32_t       kCookedVersion         = 11;
 inline constexpr std::uint32_t       kCookedInvalidIndex    = 0xFFFF'FFFFu;
 inline constexpr std::size_t         kCookedBlobAlignment   = 16;
 inline constexpr std::size_t         kCookedRecordAlignment = 8;
@@ -27,6 +27,21 @@ enum struct CookedAssetType : std::uint32_t {
     Material = 1,
     Scene    = 2,
     Motion   = 3,
+};
+
+enum CookedExtensionFlags : std::uint32_t {
+    kCookedExtensionOptional = 0,
+    kCookedExtensionRequired = 1 << 0,
+};
+
+// Explicit wire values, independent of runtime enum order.
+enum class ExtensionTargetKind : std::uint32_t {
+    Asset    = 0,  // Root asset itself (Scene, Material, or Motion)
+    Node     = 1,  // SceneRecord::nodes[target_index]
+    Mesh     = 2,  // SceneRecord::meshes[target_index]
+    Material = 3,  // SceneRecord::materials[target_index]
+    Skin     = 4,  // SceneRecord::skins[target_index]
+    Clip     = 5,  // SceneRecord::clips[target_index] (Scene or Motion)
 };
 
 // References into the blob section (bytes).
@@ -47,6 +62,16 @@ struct StringRef {
     std::uint32_t length = 0;
 };
 
+struct ExtensionRecord {
+    StringRef           type_id{};
+    std::uint32_t       version      = 0;
+    std::uint32_t       flags        = kCookedExtensionOptional;
+    ExtensionTargetKind target_kind  = ExtensionTargetKind::Asset;
+    std::uint32_t       target_index = kCookedInvalidIndex;
+    ArrayRef            external_refs{};  // -> StringRef[] (asset-root-relative external file paths)
+    BufferView          payload{};        // 16-byte aligned bytes in blob section
+};
+
 struct CookedFileHeader {
     std::array<char, 4> magic{};
     std::uint32_t       version = 0;
@@ -56,6 +81,7 @@ struct CookedFileHeader {
     BufferView          strings{};
     BufferView          blob{};
     std::uint64_t       root_offset = 0;  // root record offset inside the meta section
+    ArrayRef            extensions{};     // -> ExtensionRecord[] inside the meta section
     std::uint64_t       reserved    = 0;
 };
 
@@ -331,7 +357,8 @@ static_assert(sizeof(math::mat4f) == 64 && alignof(math::mat4f) == 4);
 static_assert(sizeof(BufferView) == 16);
 static_assert(sizeof(ArrayRef) == 16);
 static_assert(sizeof(StringRef) == 8);
-static_assert(sizeof(CookedFileHeader) == 80);
+static_assert(sizeof(ExtensionRecord) == 56);
+static_assert(sizeof(CookedFileHeader) == 96);
 static_assert(sizeof(ParameterRecord) == 104);
 static_assert(sizeof(ShaderModuleRecord) == 24);
 static_assert(sizeof(ShaderRecord) == 56);
@@ -363,13 +390,14 @@ static_assert(CookedRecord<MotionRecord> && CookedRecord<MotionStateRecord> &&
               CookedRecord<MotionEventRecord> && CookedRecord<MotionTransitionRecord>);
 
 static_assert(
-    CookedRecord<CookedFileHeader> && CookedRecord<ParameterRecord> && CookedRecord<ShaderRecord> &&
-    CookedRecord<PipelineRecord> && CookedRecord<PassRecord> && CookedRecord<MaterialRecord> &&
-    CookedRecord<VertexAttributeRecord> && CookedRecord<SubMeshRecord> && CookedRecord<MeshRecord> &&
-    CookedRecord<MeshInstanceRecord> && CookedRecord<CameraRecord> && CookedRecord<LightRecord> &&
-    CookedRecord<SceneRecord> && CookedRecord<NodeRecord> && CookedRecord<AffineMatrixRecord> &&
-    CookedRecord<SkinRecord> && CookedRecord<CurveRecord> && CookedRecord<AnimationTrackRecord> &&
-    CookedRecord<AnimationClipRecord> && CookedRecord<AnimationPlayerRecord> &&
-    CookedRecord<AnimationTargetRecord> && CookedRecord<SkinnedMeshRecord>);
+    CookedRecord<CookedFileHeader> && CookedRecord<ExtensionRecord> && CookedRecord<ParameterRecord> &&
+    CookedRecord<ShaderRecord> && CookedRecord<PipelineRecord> && CookedRecord<PassRecord> &&
+    CookedRecord<MaterialRecord> && CookedRecord<VertexAttributeRecord> && CookedRecord<SubMeshRecord> &&
+    CookedRecord<MeshRecord> && CookedRecord<MeshInstanceRecord> && CookedRecord<CameraRecord> &&
+    CookedRecord<LightRecord> && CookedRecord<SceneRecord> && CookedRecord<NodeRecord> &&
+    CookedRecord<AffineMatrixRecord> && CookedRecord<SkinRecord> && CookedRecord<CurveRecord> &&
+    CookedRecord<AnimationTrackRecord> && CookedRecord<AnimationClipRecord> &&
+    CookedRecord<AnimationPlayerRecord> && CookedRecord<AnimationTargetRecord> &&
+    CookedRecord<SkinnedMeshRecord>);
 
 }  // namespace hitagi::asset

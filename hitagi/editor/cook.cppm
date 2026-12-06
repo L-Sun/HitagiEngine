@@ -55,17 +55,71 @@ private:
 enum class SceneCookState { Initial,
                             Current };
 
+struct CookedExtensionInput {
+    std::string                        type_id;
+    std::uint32_t                      version      = 1;
+    std::uint32_t                      flags        = asset::kCookedExtensionOptional;
+    asset::ExtensionTargetKind         target_kind  = asset::ExtensionTargetKind::Asset;
+    std::uint32_t                      target_index = asset::kCookedInvalidIndex;
+    std::vector<std::filesystem::path> external_refs;
+    std::vector<std::byte>             payload;
+};
+
+struct CookedSceneIndexMap {
+    const std::unordered_map<ecs::Entity, std::uint32_t>&        nodes;
+    std::span<const std::shared_ptr<asset::Mesh>>                meshes;
+    std::span<const std::shared_ptr<asset::Material>>            materials;
+    std::span<const std::shared_ptr<const asset::Skin>>          skins;
+    std::span<const std::shared_ptr<const asset::AnimationClip>> clips;
+
+    auto NodeIndex(ecs::Entity entity) const -> std::uint32_t {
+        const auto iter = nodes.find(entity);
+        if (iter == nodes.end()) throw std::out_of_range("Entity is not part of the cooked scene.");
+        return iter->second;
+    }
+
+    auto MeshIndex(const std::shared_ptr<asset::Mesh>& mesh) const -> std::uint32_t {
+        const auto iter = std::ranges::find(meshes, mesh);
+        if (iter == meshes.end()) throw std::out_of_range("Mesh is not part of the cooked scene.");
+        return static_cast<std::uint32_t>(iter - meshes.begin());
+    }
+
+    auto MaterialIndex(const std::shared_ptr<asset::Material>& material) const -> std::uint32_t {
+        const auto iter = std::ranges::find(materials, material);
+        if (iter == materials.end()) throw std::out_of_range("Material is not part of the cooked scene.");
+        return static_cast<std::uint32_t>(iter - materials.begin());
+    }
+
+    auto SkinIndex(const std::shared_ptr<const asset::Skin>& skin) const -> std::uint32_t {
+        const auto iter = std::ranges::find(skins, skin);
+        if (iter == skins.end()) throw std::out_of_range("Skin is not part of the cooked scene.");
+        return static_cast<std::uint32_t>(iter - skins.begin());
+    }
+
+    auto ClipIndex(const std::shared_ptr<const asset::AnimationClip>& clip) const -> std::uint32_t {
+        const auto iter = std::ranges::find(clips, clip);
+        if (iter == clips.end()) throw std::out_of_range("AnimationClip is not part of the cooked scene.");
+        return static_cast<std::uint32_t>(iter - clips.begin());
+    }
+};
+
+using EditorSceneExtensionCooker =
+    std::function<void(const asset::Scene&, const CookedSceneIndexMap&, std::vector<CookedExtensionInput>&)>;
+
 struct EditorCookOptions {
-    std::filesystem::path    asset_root_path;
-    const EditorCookContext* context       = nullptr;
-    SceneCookState           scene_state   = SceneCookState::Initial;
-    bool                     weld_vertices = false;
+    std::filesystem::path                   asset_root_path;
+    const EditorCookContext*                context                        = nullptr;
+    SceneCookState                          scene_state                    = SceneCookState::Initial;
+    bool                                    weld_vertices                  = false;
+    bool                                    preserve_unconsumed_extensions = true;
+    std::vector<CookedExtensionInput>       extensions;
+    std::vector<EditorSceneExtensionCooker> scene_extension_cookers;
 };
 
 // HTGC binary writers, the cooked output consumed by the runtime (see docs/assets/cooked_binary_format.md).
 auto CookEditorMaterial(const EditorMaterial& material, const EditorCookOptions& options = {}) -> core::Buffer;
 auto CookEditorScene(asset::Scene& scene, EditorCookOptions options = {}) -> core::Buffer;
-auto CookEditorMotion(const asset::MotionDefinition& motion) -> core::Buffer;
+auto CookEditorMotion(const asset::MotionDefinition& motion, const EditorCookOptions& options = {}) -> core::Buffer;
 auto SliceAnimationClip(const asset::AnimationClip& source, double start, double end, std::string_view name) -> std::shared_ptr<asset::AnimationClip>;
 
 }  // namespace hitagi
@@ -217,9 +271,70 @@ private:
     std::pmr::vector<std::byte> m_Data;
 };
 
+auto BuildExtensionRecords(
+    SectionBuilder&                        meta,
+    StringTableBuilder&                    strings,
+    SectionBuilder&                        blob,
+    asset::CookedAssetType                 asset_type,
+    std::span<const CookedExtensionInput>  inputs,
+    const asset::CookedExtensionStore*     unconsumed,
+    const EditorCookOptions&               options,
+    std::uint64_t                          node_count,
+    std::uint64_t                          mesh_count,
+    std::uint64_t                          material_count,
+    std::uint64_t                          skin_count,
+    std::uint64_t                          clip_count) -> asset::ArrayRef {
+    std::vector<asset::ExtensionRecord> records;
+    const auto append_one = [&](std::string_view type_id, std::uint32_t version, std::uint32_t flags,
+                                asset::ExtensionTargetKind target_kind, std::uint32_t target_index,
+                                std::span<const std::filesystem::path> ext_refs,
+                                std::span<const std::byte> payload) {
+        if (type_id.empty()) {
+            throw std::invalid_argument("HTGC extension type_id cannot be empty.");
+        }
+        if ((flags & ~asset::kCookedExtensionRequired) != 0u) {
+            throw std::invalid_argument(std::format("HTGC extension '{}' has unknown flags.", type_id));
+        }
+        asset::ValidateExtensionTarget(
+            asset_type, target_kind, target_index,
+            node_count, mesh_count, material_count, skin_count, clip_count);
+
+        std::vector<asset::StringRef> ref_strings;
+        ref_strings.reserve(ext_refs.size());
+        for (const auto& path : ext_refs) {
+            const auto normalized = CookedPath(path, options.asset_root_path);
+            if (!normalized.empty()) ref_strings.push_back(strings.Add(normalized));
+        }
+
+        records.push_back({
+            .type_id       = strings.Add(type_id),
+            .version       = version,
+            .flags         = flags,
+            .target_kind   = target_kind,
+            .target_index  = target_index,
+            .external_refs = meta.AppendArray(std::span<const asset::StringRef>{ref_strings}),
+            .payload       = blob.AppendBytes(payload, asset::kCookedBlobAlignment),
+        });
+    };
+
+    if (options.preserve_unconsumed_extensions && unconsumed && !unconsumed->Empty()) {
+        for (const auto& ext : unconsumed->All()) {
+            append_one(ext.type_id, ext.version, ext.flags, ext.target_kind, ext.target_index,
+                       ext.external_refs, ext.payload.Span<const std::byte>());
+        }
+    }
+    for (const auto& ext : inputs) {
+        append_one(ext.type_id, ext.version, ext.flags, ext.target_kind, ext.target_index,
+                   ext.external_refs, ext.payload);
+    }
+
+    return meta.AppendArray(std::span<const asset::ExtensionRecord>{records});
+}
+
 auto AssembleCookedFile(
     asset::CookedAssetType    asset_type,
     std::uint64_t             root_offset,
+    asset::ArrayRef           extensions,
     const SectionBuilder&     meta,
     const StringTableBuilder& strings,
     const SectionBuilder&     blob) -> core::Buffer {
@@ -239,6 +354,7 @@ auto AssembleCookedFile(
         .strings     = {.offset = strings_offset, .size = strings.Data().size()},
         .blob        = {.offset = blob_offset, .size = blob.Data().size()},
         .root_offset = root_offset,
+        .extensions  = extensions,
     };
 
     core::Buffer buffer(blob_offset + blob.Data().size());
@@ -666,7 +782,11 @@ auto CookEditorMaterial(const EditorMaterial& material, const EditorCookOptions&
 
     const auto record      = BuildMaterialRecord(meta, strings, *material.material, options);
     const auto root_offset = meta.Append(record);
-    return AssembleCookedFile(asset::CookedAssetType::Material, root_offset, meta, strings, blob);
+    const auto extensions  = BuildExtensionRecords(
+        meta, strings, blob, asset::CookedAssetType::Material,
+        options.extensions, &material.material->GetCookedExtensions(), options,
+        0, 0, 0, 0, 0);
+    return AssembleCookedFile(asset::CookedAssetType::Material, root_offset, extensions, meta, strings, blob);
 }
 
 // A channel is omitted when empty, or reduced to one key when all values are
@@ -719,7 +839,7 @@ auto BuildClipRecord(SectionBuilder& meta, StringTableBuilder& strings, SectionB
     return {.name = strings.Add(clip.GetName()), .duration = clip.GetDuration(), .tracks = meta.AppendArray(std::span<const asset::AnimationTrackRecord>(tracks))};
 }
 
-auto CookEditorMotion(const asset::MotionDefinition& motion) -> core::Buffer {
+auto CookEditorMotion(const asset::MotionDefinition& motion, const EditorCookOptions& options) -> core::Buffer {
     SectionBuilder                                                  meta, blob;
     StringTableBuilder                                              strings;
     std::map<std::vector<double>, asset::BufferView>                time_arrays;
@@ -742,7 +862,12 @@ auto CookEditorMotion(const asset::MotionDefinition& motion) -> core::Buffer {
     std::pmr::vector<asset::MotionTransitionRecord> edges;
     for (const auto& e : motion.Transitions()) edges.push_back({.from = strings.Add(e.from), .to = strings.Add(e.to), .blend = e.blend});
     const asset::MotionRecord root{.name = strings.Add(motion.GetName()), .initial = strings.Add(motion.Initial()), .clips = meta.AppendArray(std::span<const asset::AnimationClipRecord>(clips)), .states = meta.AppendArray(std::span<const asset::MotionStateRecord>(states)), .transitions = meta.AppendArray(std::span<const asset::MotionTransitionRecord>(edges))};
-    return AssembleCookedFile(asset::CookedAssetType::Motion, meta.Append(root), meta, strings, blob);
+    const auto                root_offset = meta.Append(root);
+    const auto                extensions  = BuildExtensionRecords(
+        meta, strings, blob, asset::CookedAssetType::Motion,
+        options.extensions, &motion.GetCookedExtensions(), options,
+        0, 0, 0, 0, clips.size());
+    return AssembleCookedFile(asset::CookedAssetType::Motion, root_offset, extensions, meta, strings, blob);
 }
 
 auto CookEditorScene(asset::Scene& scene, EditorCookOptions options) -> core::Buffer {
@@ -900,7 +1025,25 @@ auto CookEditorScene(asset::Scene& scene, EditorCookOptions options) -> core::Bu
         .targets        = meta.AppendArray(std::span<const asset::AnimationTargetRecord>(targets)),
         .skinned_meshes = meta.AppendArray(std::span<const asset::SkinnedMeshRecord>(skinned_meshes)),
     };
-    return AssembleCookedFile(asset::CookedAssetType::Scene, meta.Append(root), meta, strings, blob);
+    std::vector<CookedExtensionInput> all_extensions = options.extensions;
+    if (!options.scene_extension_cookers.empty()) {
+        const CookedSceneIndexMap index_map{
+            .nodes     = node_indices,
+            .meshes    = assets.meshes,
+            .materials = assets.materials,
+            .skins     = skin_assets,
+            .clips     = clip_assets,
+        };
+        for (const auto& cooker : options.scene_extension_cookers) {
+            if (cooker) cooker(scene, index_map, all_extensions);
+        }
+    }
+    const auto root_offset = meta.Append(root);
+    const auto extensions  = BuildExtensionRecords(
+        meta, strings, blob, asset::CookedAssetType::Scene,
+        all_extensions, &scene.GetCookedExtensions(), options,
+        nodes.size(), meshes.size(), materials.size(), skins.size(), clips.size());
+    return AssembleCookedFile(asset::CookedAssetType::Scene, root_offset, extensions, meta, strings, blob);
 }
 
 }  // namespace hitagi

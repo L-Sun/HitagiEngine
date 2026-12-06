@@ -2,6 +2,7 @@ export module asset.base:motion;
 import std;
 import math;
 import :resource;
+import :extension_data;
 import :animation;
 import :pose;
 
@@ -39,6 +40,8 @@ public:
     auto State(std::string_view name) const -> const MotionState&;
     void Load(const ResourceLoadContext&) final { SetLoadState(ResourceLoadState::Loaded); }
     void Unload() final { SetLoadState(ResourceLoadState::Unloaded); }
+    auto GetCookedExtensions() noexcept -> CookedExtensionStore& { return m_CookedExtensions; }
+    auto GetCookedExtensions() const noexcept -> const CookedExtensionStore& { return m_CookedExtensions; }
 
 private:
     static constexpr auto TransitionKey(std::size_t from, std::size_t to) noexcept -> std::uint64_t {
@@ -53,6 +56,7 @@ private:
     std::pmr::vector<std::optional<std::size_t>>        m_NextIndex;
     std::pmr::unordered_map<std::uint64_t, double>      m_StateTransitions;
     std::pmr::unordered_map<std::size_t, double>        m_AnyTransitions;
+    CookedExtensionStore                                m_CookedExtensions;
 };
 enum class MotionEventPhase { Point,
                               Begin,

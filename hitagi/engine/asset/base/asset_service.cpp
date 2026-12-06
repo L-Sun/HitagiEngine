@@ -12,14 +12,27 @@ import :camera;
 import :light;
 import :scene;
 import :motion;
+import :extension;
 import :cooked_binary;
 
 namespace hitagi::asset {
 
-auto AssetService::LoadCookedMotion(std::span<const std::byte> data) -> std::shared_ptr<MotionDefinition> {
-    auto motion = ParseCookedMotion(data);
+auto AssetService::LoadCookedMotion(std::span<const std::byte> data, const std::filesystem::path& asset_root_path) -> std::shared_ptr<MotionDefinition> {
+    auto motion = ParseCookedMotion(
+        data,
+        asset_root_path.empty() ? m_AssetRootPath : asset_root_path,
+        [this](const std::filesystem::path& path, std::string_view name) { return AcquireTexture(path, name); },
+        &m_Extensions);
     RegisterResource(motion);
     return motion;
+}
+
+void AssetService::RegisterCookedExtension(CookedExtensionCodec codec) {
+    m_Extensions.Register(std::move(codec));
+}
+
+void AssetService::UnregisterCookedExtension(std::string_view type_id) {
+    m_Extensions.Unregister(type_id);
 }
 
 AssetService::AssetLoadToken::AssetLoadToken()
@@ -77,7 +90,8 @@ auto AssetService::LoadCookedMaterial(std::span<const std::byte> data, const std
     auto material = ParseCookedMaterial(
         data,
         asset_root_path.empty() ? m_AssetRootPath : asset_root_path,
-        [this](const std::filesystem::path& path, std::string_view name) { return AcquireTexture(path, name); });
+        [this](const std::filesystem::path& path, std::string_view name) { return AcquireTexture(path, name); },
+        &m_Extensions);
     AddMaterial(material);
     return material;
 }
@@ -91,7 +105,8 @@ auto AssetService::LoadCookedScene(std::span<const std::byte> data, const std::f
         data,
         asset_root_path.empty() ? m_AssetRootPath : asset_root_path,
         m_JobSystem,
-        [this](const std::filesystem::path& path, std::string_view name) { return AcquireTexture(path, name); });
+        [this](const std::filesystem::path& path, std::string_view name) { return AcquireTexture(path, name); },
+        &m_Extensions);
     AddScene(scene);
     return scene;
 }

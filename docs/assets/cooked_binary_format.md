@@ -20,16 +20,16 @@ Materials and scenes used to be JSON. The bottleneck was not the structural fiel
 
 ```text
 ┌────────────────────────────────────────────┐
-│ CookedFileHeader          80 bytes         │  file offset 0
+│ CookedFileHeader          96 bytes         │  file offset 0
 ├────────────────────────────────────────────┤
 │ meta section                               │  array of fixed-size records, 8-byte aligned
 │   MaterialRecord / MeshRecord / PassRecord │
-│   ParameterRecord / SubMeshRecord / ...    │
+│   ParameterRecord / ExtensionRecord / ...  │
 ├────────────────────────────────────────────┤
 │ string table                               │  raw bytes, not NUL-terminated
 ├────────────────────────────────────────────┤
 │ blob section                               │  starts 16-byte aligned
-│   vertex attribute data / index data       │
+│   vertex/index data / extension payloads   │
 └────────────────────────────────────────────┘
 ```
 
@@ -43,15 +43,16 @@ Endianness: **little-endian only**, locked by a `static_assert` in `cooked_forma
 ## Header
 
 ```cpp
-struct CookedFileHeader {           // 80 bytes
+struct CookedFileHeader {           // 96 bytes
     std::array<char, 4> magic{};    // 'H','T','G','C'
-    std::uint32_t       version;    // kCookedVersion, currently 9
+    std::uint32_t       version;    // kCookedVersion, currently 11
     CookedAssetType     asset_type; // Material = 1, Scene = 2, Motion = 3
     std::uint32_t       flags;
     BufferView          meta;       // absolute file offset + length
     BufferView          strings;
     BufferView          blob;
     std::uint64_t       root_offset;// offset of the root record within the meta section
+    ArrayRef            extensions; // ExtensionRecord[] within the meta section (v11)
     std::uint64_t       reserved;
 };
 ```
@@ -292,3 +293,24 @@ Marker names can repeat; their sorted array indices identify distinct markers.
 Scene records retain their existing animation-player contract; runtime action
 players must be explicitly composed after loading, not silently serialized as a
 legacy player. See [motion playback](motion.md).
+
+## Extensions (v11)
+
+Version 11 adds a uniform container-level extension directory in `CookedFileHeader::extensions` (`ArrayRef` of `ExtensionRecord`, 56 bytes each). Older cooked artifacts must be re-cooked.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `type_id` | `StringRef` | Non-empty namespaced identifier (e.g. `hitagi.physics.physbone`, `app.yachiyo.cloth`) |
+| `version` | `uint32` | Extension-local schema version, decoupled from `kCookedVersion` |
+| `flags` | `uint32` | `kCookedExtensionOptional` (`0`) or `kCookedExtensionRequired` (`1 << 0`); unknown bits are rejected |
+| `target_kind` | `ExtensionTargetKind` | Explicit wire enum: `Asset=0`, `Node=1`, `Mesh=2`, `Material=3`, `Skin=4`, `Clip=5` |
+| `target_index` | `uint32` | `kCookedInvalidIndex` for `Asset`; validated dense index into the matching asset array otherwise |
+| `external_refs` | `ArrayRef` | `StringRef[]` of asset-root-relative external file paths declared by this extension |
+| `payload` | `BufferView` | 16-byte aligned binary payload in the `blob` section |
+
+### Runtime lifecycle
+
+1. **Static inspection (`InspectCookedAsset`)**: validates header/extension bounds and returns all extension summaries plus the deduplicated union of every external dependency (textures, shaders, and extension `external_refs`) without constructing runtime objects or decoding payloads.
+2. **Load (`AssetService::RegisterCookedExtension`)**: during `ParseCookedScene / Material / Motion`, each `ExtensionRecord` is dispatched to its registered `CookedExtensionCodec::decode(view, ref_map)` with read-only access to `nodes` (`node_index -> ecs::Entity`), `meshes`, `materials`, `skins`, `clips`, and texture acquisition. Missing `Required` codecs fail fast; missing `Optional` codecs preserve the raw `CookedExtensionBlob` in the root asset's `CookedExtensionStore` (and re-cook preserves unconsumed blobs by default).
+3. **Instantiation (`InstantiateScene`)**: when `const CookedExtensionRegistry*` is supplied, registered `CookedExtensionCodec::instantiate(source, target, remap)` hooks clone extension ECS components and remap internal `ecs::Entity` handles atomically alongside core components.
+4. **Cook (`EditorCookOptions`)**: modules supply static `extensions` or ECS-aware `scene_extension_cookers` receiving `CookedSceneIndexMap`. `asset.base` remains completely decoupled from domain-specific extension schemas.

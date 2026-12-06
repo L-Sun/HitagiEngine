@@ -3,6 +3,7 @@ import std;
 import ecs;
 import core;
 import :resource;
+import :extension_data;
 import :mesh;
 import :transform;
 import :animation;
@@ -24,9 +25,12 @@ public:
     void Unload() final;
     auto GetWorld() noexcept -> ecs::World& { return m_World; }
     auto GetWorld() const noexcept -> const ecs::World& { return m_World; }
+    auto GetCookedExtensions() noexcept -> CookedExtensionStore& { return m_CookedExtensions; }
+    auto GetCookedExtensions() const noexcept -> const CookedExtensionStore& { return m_CookedExtensions; }
 
 private:
-    ecs::World m_World;
+    ecs::World           m_World;
+    CookedExtensionStore m_CookedExtensions;
 };
 
 }  // namespace hitagi::asset

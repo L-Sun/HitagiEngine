@@ -13,6 +13,7 @@ import :camera;
 import :light;
 import :scene;
 import :motion;
+import :extension;
 
 export namespace hitagi::asset {
 
@@ -45,7 +46,12 @@ public:
     auto LoadCookedMaterial(const core::Buffer& data, const std::filesystem::path& asset_root_path = {}) -> std::shared_ptr<Material>;
     auto LoadCookedScene(std::span<const std::byte> data, const std::filesystem::path& asset_root_path = {}) -> std::shared_ptr<Scene>;
     auto LoadCookedScene(const core::Buffer& data, const std::filesystem::path& asset_root_path = {}) -> std::shared_ptr<Scene>;
-    auto LoadCookedMotion(std::span<const std::byte> data) -> std::shared_ptr<MotionDefinition>;
+    auto LoadCookedMotion(std::span<const std::byte> data, const std::filesystem::path& asset_root_path = {}) -> std::shared_ptr<MotionDefinition>;
+
+    // Register/unregister HTGC extension codecs (decode + optional InstantiateScene clone hook).
+    void RegisterCookedExtension(CookedExtensionCodec codec);
+    void UnregisterCookedExtension(std::string_view type_id);
+    auto GetCookedExtensions() const noexcept -> const CookedExtensionRegistry& { return m_Extensions; }
 
     class AssetLoadToken {
     public:
@@ -112,6 +118,7 @@ private:
 
     std::pmr::vector<std::shared_future<void>> m_AsyncJobs;
     std::mutex                                 m_AsyncJobsMutex;
+    CookedExtensionRegistry                    m_Extensions;
 };
 
 }  // namespace hitagi::asset

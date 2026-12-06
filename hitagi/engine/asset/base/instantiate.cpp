@@ -10,6 +10,7 @@ import :skin;
 import :animation;
 import :pose;
 import :motion;
+import :extension;
 
 export namespace hitagi::asset {
 
@@ -20,15 +21,19 @@ struct SceneInstance {
 
 // Copies asset.base scene components and playback state, sharing resources.
 // Rebuilds derived hierarchy/transform/skin state on the next World update.
+// When `extensions` is provided, registered extension instantiate hooks run for
+// every entity pair with a remapping function for internal Entity references.
 // The host installs ScenePlugin in target_world and serializes structural edits.
 // Invalid bindings throw invalid_argument; any failure removes all new entities.
-auto InstantiateScene(const Scene& source, ecs::World& target_world, ecs::Entity parent = {}) -> SceneInstance;
+auto InstantiateScene(const Scene& source, ecs::World& target_world, ecs::Entity parent = {},
+                      const CookedExtensionRegistry* extensions = nullptr) -> SceneInstance;
 
 }  // namespace hitagi::asset
 
 namespace hitagi::asset {
 
-auto InstantiateScene(const Scene& source, ecs::World& target_world, ecs::Entity parent) -> SceneInstance {
+auto InstantiateScene(const Scene& source, ecs::World& target_world, ecs::Entity parent,
+                      const CookedExtensionRegistry* extensions) -> SceneInstance {
     const auto& source_manager = source.GetWorld().GetEntityManager();
     auto&       target_manager = target_world.GetEntityManager();
     if (parent != ecs::Entity{} &&
@@ -125,6 +130,17 @@ auto InstantiateScene(const Scene& source, ecs::World& target_world, ecs::Entity
                     skin.joints.push_back(mapped);
                 }
                 clone.Emplace<SkinnedMesh>(std::move(skin));
+            }
+        }
+        // Clone registered extension components after all core components exist so hooks
+        // can inspect them and remap arbitrary Entity references across the instance.
+        if (extensions && !extensions->Empty()) {
+            const EntityRemapFn remap_fn = [&](ecs::Entity source_entity) -> ecs::Entity {
+                if (source_entity == ecs::Entity{}) return {};
+                return remap(source_entity);
+            };
+            for (const auto entity : sources) {
+                extensions->CloneEntityExtensions(entity, result.entities.at(entity), remap_fn);
             }
         }
         // Bind only after every target hierarchy and Transform exists.

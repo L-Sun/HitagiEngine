@@ -11,6 +11,7 @@ import math;
 import ecs;
 import interop.magic_enum;
 import :cooked_format;
+import :extension_data;
 import :shader;
 import :pipeline;
 import :texture;
@@ -23,6 +24,7 @@ import :transform;
 import :animation;
 import :motion;
 import :skin;
+import :extension;
 
 using namespace hitagi::math;
 
@@ -341,9 +343,83 @@ auto LightParametersFromRecord(const CookedReader& reader, const LightRecord& re
     };
 }
 
-auto ParseCookedMaterial(std::span<const std::byte> data, const std::filesystem::path& asset_root_path, const CookedTextureResolver& texture_resolver) -> std::shared_ptr<Material> {
+void DecodeCookedExtensions(
+    const CookedReader&            reader,
+    const CookedAssetRefMap&       ref_map,
+    CookedExtensionStore&          unconsumed_store,
+    const CookedExtensionRegistry* registry) {
+    for (const auto& rec : reader.ReadArray<ExtensionRecord>(reader.GetHeader().extensions)) {
+        const auto type_id = reader.GetString(rec.type_id);
+        if (type_id.empty()) {
+            throw std::runtime_error("HTGC extension record has an empty type_id.");
+        }
+        if ((rec.flags & ~kCookedExtensionRequired) != 0u) {
+            throw std::runtime_error(std::format("HTGC extension '{}' has unknown flags.", type_id));
+        }
+        ValidateExtensionTarget(
+            ref_map.asset_type, rec.target_kind, rec.target_index,
+            ref_map.nodes.size(), ref_map.meshes.size(), ref_map.materials.size(),
+            ref_map.skins.size(), ref_map.clips.size());
+
+        const auto payload = reader.GetBlob(rec.payload);
+        if (rec.payload.size > 0 && (rec.payload.offset % kCookedBlobAlignment) != 0) {
+            throw std::runtime_error(std::format("HTGC extension '{}' payload is not 16-byte aligned.", type_id));
+        }
+
+        std::vector<std::filesystem::path> resolved_refs;
+        resolved_refs.reserve(static_cast<std::size_t>(rec.external_refs.count));
+        for (const auto& ref : reader.ReadArray<StringRef>(rec.external_refs)) {
+            const auto raw = reader.GetString(ref);
+            if (!raw.empty()) {
+                resolved_refs.emplace_back(ResolveCookedPath(raw, ref_map.asset_root_path));
+            }
+        }
+
+        const auto codec = registry ? registry->Find(type_id) : std::nullopt;
+        if (codec && codec->decode) {
+            const CookedExtensionView view{
+                .type_id       = type_id,
+                .version       = rec.version,
+                .flags         = rec.flags,
+                .target_kind   = rec.target_kind,
+                .target_index  = rec.target_index,
+                .external_refs = resolved_refs,
+                .payload       = payload,
+            };
+            codec->decode(view, ref_map);
+        } else if ((rec.flags & kCookedExtensionRequired) != 0u) {
+            throw std::runtime_error(std::format(
+                "HTGC asset requires unregistered extension '{}' (version {}).", type_id, rec.version));
+        } else {
+            std::pmr::vector<std::filesystem::path> refs_copy(resolved_refs.begin(), resolved_refs.end());
+            unconsumed_store.Add({
+                .type_id       = std::pmr::string(type_id),
+                .version       = rec.version,
+                .flags         = rec.flags,
+                .target_kind   = rec.target_kind,
+                .target_index  = rec.target_index,
+                .external_refs = std::move(refs_copy),
+                .payload       = core::Buffer(payload),
+            });
+        }
+    }
+}
+
+auto ParseCookedMaterial(
+    std::span<const std::byte>     data,
+    const std::filesystem::path&   asset_root_path,
+    const CookedTextureResolver&   texture_resolver,
+    const CookedExtensionRegistry* extensions = nullptr) -> std::shared_ptr<Material> {
     const CookedReader reader(data, CookedAssetType::Material);
-    return MaterialFromRecord(reader, reader.Read<MaterialRecord>(reader.GetHeader().root_offset), asset_root_path, texture_resolver);
+    auto               material = MaterialFromRecord(reader, reader.Read<MaterialRecord>(reader.GetHeader().root_offset), asset_root_path, texture_resolver);
+    const CookedAssetRefMap ref_map{
+        .asset_type      = CookedAssetType::Material,
+        .asset_root_path = asset_root_path,
+        .material        = material,
+        .acquire_texture = texture_resolver,
+    };
+    DecodeCookedExtensions(reader, ref_map, material->GetCookedExtensions(), extensions);
+    return material;
 }
 
 template <typename T>
@@ -411,7 +487,11 @@ auto ClipFromRecord(const CookedReader& reader, const AnimationClipRecord& recor
     return std::make_shared<AnimationClip>(record.duration, std::move(tracks), reader.GetString(record.name));
 }
 
-auto ParseCookedMotion(std::span<const std::byte> data) -> std::shared_ptr<MotionDefinition> {
+auto ParseCookedMotion(
+    std::span<const std::byte>     data,
+    const std::filesystem::path&   asset_root_path  = {},
+    const CookedTextureResolver&   texture_resolver = {},
+    const CookedExtensionRegistry* extensions       = nullptr) -> std::shared_ptr<MotionDefinition> {
     const CookedReader                                     reader(data, CookedAssetType::Motion);
     const auto                                             root = reader.Read<MotionRecord>(reader.GetHeader().root_offset);
     std::pmr::vector<std::shared_ptr<const AnimationClip>> clips;
@@ -428,10 +508,24 @@ auto ParseCookedMotion(std::span<const std::byte> data) -> std::shared_ptr<Motio
     std::pmr::vector<MotionTransition> edges;
     for (const auto e : reader.ReadArray<MotionTransitionRecord>(root.transitions))
         edges.push_back({.from = std::pmr::string(reader.GetString(e.from)), .to = std::pmr::string(reader.GetString(e.to)), .blend = e.blend});
-    return std::make_shared<MotionDefinition>(std::move(states), std::move(edges), reader.GetString(root.initial), reader.GetString(root.name));
+    auto motion = std::make_shared<MotionDefinition>(std::move(states), std::move(edges), reader.GetString(root.initial), reader.GetString(root.name));
+    const CookedAssetRefMap ref_map{
+        .asset_type      = CookedAssetType::Motion,
+        .asset_root_path = asset_root_path,
+        .motion          = motion,
+        .clips           = clips,
+        .acquire_texture = texture_resolver,
+    };
+    DecodeCookedExtensions(reader, ref_map, motion->GetCookedExtensions(), extensions);
+    return motion;
 }
 
-auto ParseCookedScene(std::span<const std::byte> data, const std::filesystem::path& asset_root_path, core::JobSystem& job_system, const CookedTextureResolver& texture_resolver) -> std::shared_ptr<Scene> {
+auto ParseCookedScene(
+    std::span<const std::byte>     data,
+    const std::filesystem::path&   asset_root_path,
+    core::JobSystem&               job_system,
+    const CookedTextureResolver&   texture_resolver,
+    const CookedExtensionRegistry* extensions = nullptr) -> std::shared_ptr<Scene> {
     const CookedReader reader(data, CookedAssetType::Scene);
     const auto         root  = reader.Read<SceneRecord>(reader.GetHeader().root_offset);
     const auto         nodes = reader.ReadArray<NodeRecord>(root.nodes) | std::ranges::to<std::vector>();
@@ -551,6 +645,19 @@ auto ParseCookedScene(std::span<const std::byte> data, const std::filesystem::pa
         for (auto node : reader.ReadArray<std::uint32_t>(record.joints)) joints.emplace_back(entity_at(node));
         entity.Emplace<SkinnedMesh>(skins[record.skin], std::move(joints));
     }
+    std::vector<std::shared_ptr<const AnimationClip>> const_clips(clips.begin(), clips.end());
+    const CookedAssetRefMap ref_map{
+        .asset_type      = CookedAssetType::Scene,
+        .asset_root_path = asset_root_path,
+        .scene           = scene,
+        .nodes           = entities,
+        .meshes          = meshes,
+        .materials       = materials,
+        .skins           = skins,
+        .clips           = const_clips,
+        .acquire_texture = texture_resolver,
+    };
+    DecodeCookedExtensions(reader, ref_map, scene->GetCookedExtensions(), extensions);
     // Evaluates the serialized time, without advancing it, and rebuilds caches.
     scene->GetWorld().Update(job_system, 0.0);
     return scene;
