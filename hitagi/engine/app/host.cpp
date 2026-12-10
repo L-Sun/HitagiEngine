@@ -17,7 +17,7 @@ public:
     App(const App&)            = delete;
     App& operator=(const App&) = delete;
 
-    auto GetWorld() noexcept -> ecs::World& { return *m_World; }
+    auto GetWorld() noexcept -> ecs::World& { return *m_World.get(); }
     auto GetDeltaTime() const noexcept { return m_Clock.DeltaTime(); }
 
     template <typename Plugin>
@@ -52,7 +52,7 @@ public:
         for (const auto& sub : m_SubApps)
             if (sub.name == name) throw std::logic_error("Duplicate SubApp");
         auto  app    = std::make_unique<App>(m_Runtime, name);
-        auto& result = *app;
+        auto& result = *app.get();
         m_SubApps.push_back({.name = std::pmr::string(name), .app = std::move(app), .extract = std::move(extract)});
         return result;
     }
@@ -143,7 +143,7 @@ void App::TickFrame() {
     } guard{.app = *this};
     m_World->Update(m_FrameJobs, m_Clock.DeltaTime().count());
     for (auto& sub : m_SubApps) {
-        if (sub.extract) sub.extract(*m_World, sub.app->GetWorld());
+        if (sub.extract) sub.extract(*m_World.get(), sub.app->GetWorld());
         sub.app->TickFrame();
     }
     m_Clock.Tick();
