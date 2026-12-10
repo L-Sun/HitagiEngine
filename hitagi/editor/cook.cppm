@@ -156,7 +156,7 @@ auto SliceAnimationClip(const asset::AnimationClip& source, double start, double
 
 auto CookedPath(const std::filesystem::path& path, const std::filesystem::path& root) -> std::string {
     if (path.empty()) return {};
-    if (root.empty()) return path.generic_string();
+    if (root.empty() || core::IOService::HasMountScheme(path)) return path.generic_string();
 
     std::error_code error;
     const auto      absolute_path = std::filesystem::absolute(path, error).lexically_normal();

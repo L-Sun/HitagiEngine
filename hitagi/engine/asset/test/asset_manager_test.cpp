@@ -16,7 +16,7 @@ using namespace hitagi::testing;
 
 namespace hitagi::testing {
 
-constexpr std::string_view kTestImagePath = "assets/test/test.png";
+constexpr std::string_view kTestImagePath = "tests/fixtures/test.png";
 
 auto ReadStoredHandle(const Material& material) -> gfx::BindlessHandle {
     const auto passes = material.GetPasses();
@@ -44,28 +44,28 @@ using AsyncTextureLoadTest = AssetFixture;
 // ---------------------------------------------------------------------------
 
 TEST_F(AssetRegistryTest, AcquireTextureDeduplicatesByPath) {
-    AssetService assets(file_io, job_system, "assets");
+    AssetService assets(file_io, job_system, "tests/fixtures");
 
     const auto first  = assets.AcquireTexture(kTestImagePath);
     const auto second = assets.AcquireTexture(kTestImagePath);
     ASSERT_TRUE(first);
     EXPECT_EQ(first, second);
 
-    const auto other = assets.AcquireTexture("assets/test/test.jpg");
+    const auto other = assets.AcquireTexture("tests/fixtures/test.jpg");
     ASSERT_TRUE(other);
     EXPECT_NE(first, other);
 }
 
 TEST_F(AssetRegistryTest, AcquireTextureNormalizesPath) {
-    AssetService assets(file_io, job_system, "assets");
+    AssetService assets(file_io, job_system, "tests/fixtures");
 
     const auto direct   = assets.AcquireTexture(kTestImagePath);
-    const auto indirect = assets.AcquireTexture("assets/test/../test/test.png");
+    const auto indirect = assets.AcquireTexture("tests/fixtures/../fixtures/test.png");
     EXPECT_EQ(direct, indirect);
 }
 
 TEST_F(AssetRegistryTest, RegistryDoesNotExtendTextureLifetime) {
-    AssetService assets(file_io, job_system, "assets");
+    AssetService assets(file_io, job_system, "tests/fixtures");
 
     std::weak_ptr<Texture> observer;
     {
@@ -81,7 +81,7 @@ TEST_F(AssetRegistryTest, RegistryDoesNotExtendTextureLifetime) {
 }
 
 TEST_F(AssetRegistryTest, GetMaterialReflectsLifetime) {
-    AssetService assets(file_io, job_system, "assets");
+    AssetService assets(file_io, job_system, "tests/fixtures");
 
     auto material = std::make_shared<Material>(MaterialParameters{}, std::pmr::vector<MaterialPass>{}, "TestRegistryMaterial");
     assets.AddMaterial(material);
@@ -92,7 +92,7 @@ TEST_F(AssetRegistryTest, GetMaterialReflectsLifetime) {
 }
 
 TEST_F(AssetRegistryTest, FindResourceByUUID) {
-    AssetService assets(file_io, job_system, "assets");
+    AssetService assets(file_io, job_system, "tests/fixtures");
 
     auto       texture = assets.AcquireTexture(kTestImagePath);
     const auto uuid    = texture->GetUUID();
@@ -103,7 +103,7 @@ TEST_F(AssetRegistryTest, FindResourceByUUID) {
 }
 
 TEST_F(AssetRegistryTest, ImportTextureDeduplicatesByPath) {
-    AssetService assets(file_io, job_system, "assets");
+    AssetService assets(file_io, job_system, "tests/fixtures");
 
     const auto first  = assets.ImportTexture(kTestImagePath);
     const auto second = assets.ImportTexture(kTestImagePath);
@@ -124,7 +124,7 @@ TEST_F(SceneResidencyTest, UnloadSceneReleasesMeshAndMaterialGPUData) {
     hitagi::gfx::CommandQueues  queues(*device);
     auto                        bindings = hitagi::gfx::BindlessUtils::Create(*device);
     hitagi::gfx::ShaderCompiler compiler{"Tests"};
-    AssetService                assets(file_io, job_system, "assets");
+    AssetService                assets(file_io, job_system, "tests/fixtures");
 
     const auto material = std::make_shared<Material>(
         MaterialParameters{{.name = "base_color", .value = vec4f{1, 1, 1, 1}}},
@@ -201,7 +201,7 @@ TEST_F(AsyncTextureLoadTest, FileBackedTextureLoadsAsynchronously) {
     hitagi::gfx::CommandQueues  queues(*device);
     auto                        bindings = hitagi::gfx::BindlessUtils::Create(*device);
     hitagi::gfx::ShaderCompiler compiler{"Tests"};
-    AssetService                assets(file_io, job_system, "assets");
+    AssetService                assets(file_io, job_system, "tests/fixtures");
 
     const ResourceLoadContext context{.device = *device, .queues = queues, .bindings = *bindings, .shader_compiler = compiler};
 
@@ -231,7 +231,7 @@ TEST_F(AsyncTextureLoadTest, MaterialUsesPlaceholderUntilTextureReady) {
     hitagi::gfx::CommandQueues  queues(*device);
     auto                        bindings = hitagi::gfx::BindlessUtils::Create(*device);
     hitagi::gfx::ShaderCompiler compiler{"Tests"};
-    AssetService                assets(file_io, job_system, "assets");
+    AssetService                assets(file_io, job_system, "tests/fixtures");
 
     const ResourceLoadContext context{.device = *device, .queues = queues, .bindings = *bindings, .shader_compiler = compiler};
 

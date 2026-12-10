@@ -181,6 +181,9 @@ TEST(ShaderProgramTest, RejectsInvalidProgramsWithoutPoisoningTheCompiler) {
                                           {.name = "same", .source_code = "float value() { return 2; }"},
                                       }};
     EXPECT_THROW(compiler.LoadProgram(duplicate, ShaderTarget::SPIRV), std::invalid_argument);
+    // File-backed modules must supply an explicit path; bare module names are never searched implicitly.
+    const ShaderProgramDesc missing_path{.modules = {{.name = "skinning"}}};
+    EXPECT_THROW(compiler.LoadProgram(missing_path, ShaderTarget::SPIRV), std::invalid_argument);
     const auto desc = ToShaderDesc(shader_descs[1]);
     EXPECT_FALSE(compiler.LoadProgram(desc.program, ShaderTarget::SPIRV)->Compile(desc.entry, desc.type).bytecode.Empty());
 }

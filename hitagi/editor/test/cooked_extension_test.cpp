@@ -271,14 +271,14 @@ TEST(CookedExtensionTest, MaterialAndMotionExtensionsAndStaticDependencyInspecti
     // Material with asset-level extension + external_refs
     auto mat = std::make_shared<Material>(MaterialParameters{}, std::pmr::vector<MaterialPass>{}, "toon_mat");
     EditorCookOptions mat_opts;
-    mat_opts.asset_root_path = "assets";
+    mat_opts.asset_root_path = "tests/fixtures";
     mat_opts.extensions.push_back({
         .type_id       = "app.yachiyo.gurukun",
         .version       = 3,
         .flags         = kCookedExtensionOptional,
         .target_kind   = ExtensionTargetKind::Asset,
         .target_index  = kCookedInvalidIndex,
-        .external_refs = {"assets/textures/sdf_face.png", "assets/textures/matcap.png"},
+        .external_refs = {"tests/fixtures/textures/sdf_face.png", "tests/fixtures/textures/matcap.png"},
         .payload       = ToBytes(vec4f(1.0f, 2.0f, 3.0f, 4.0f)),
     });
     const auto mat_cooked = CookEditorMaterial({.material = mat}, mat_opts);

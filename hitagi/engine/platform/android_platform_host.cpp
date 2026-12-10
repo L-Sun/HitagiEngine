@@ -90,7 +90,7 @@ void SyncApkAssetsToInternalStorage(ad::android_app* app) {
             out.write(apk_stamp.data(), static_cast<std::streamsize>(apk_stamp.size()));
         }
     } else {
-        for (const char* sub : {"assets/fonts", "assets/shaders/precompiled"}) {
+        for (const char* sub : {"hitagi/engine/assets/fonts", "hitagi/engine/assets/shaders/precompiled"}) {
             ExtractAssetDir(mgr, sub, root);
         }
     }

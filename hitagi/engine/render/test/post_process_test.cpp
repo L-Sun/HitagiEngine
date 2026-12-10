@@ -12,7 +12,7 @@ using namespace hitagi::render::postprocess;
 TEST(PostProcessShaderTest, AllTargetLayoutsAndEntries) {
     gfx::ShaderCompiler compiler("PostProcess ABI");
     for (auto target : {gfx::ShaderTarget::DXIL, gfx::ShaderTarget::SPIRV, gfx::ShaderTarget::Metal}) {
-        auto program = compiler.LoadProgram({.modules = {{.name = "post_process"}}}, target);
+        auto program = compiler.LoadProgram({.modules = {{.name = "post_process", .path = "engine://shaders/render/post_process.slang"}}}, target);
         EXPECT_NO_THROW(ValidateShaderLayout(*program));
         EXPECT_NO_THROW(program->Compile("VSMain", gfx::ShaderType::Vertex));
         EXPECT_NO_THROW(program->Compile("PSMain", gfx::ShaderType::Pixel));

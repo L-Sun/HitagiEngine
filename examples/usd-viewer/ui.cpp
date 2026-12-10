@@ -166,7 +166,7 @@ void USDViewer::BuildUi() {
         m_Gui.BeginRow({.gap = 6, .align = gui::Align::Center});
         m_Gui.Label("SAMPLES", {.font_size = 10, .color = text_dim});
         if (m_Gui.Button("sample.studio", "Studio", tool_btn)) open("examples/usd-viewer/assets/studio.usda");
-        if (m_Gui.Button("sample.texture", "Texture", tool_btn)) open("assets/test/pbr_texture_golden.usda");
+        if (m_Gui.Button("sample.texture", "Texture", tool_btn)) open("tests/fixtures/pbr_texture_golden.usda");
         if (m_Gui.Button("sample.skinned", "Skinned", tool_btn)) open("examples/usd-viewer/assets/skinned.usda");
         m_Gui.End();
         m_Gui.End();

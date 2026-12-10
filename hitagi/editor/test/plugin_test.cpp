@@ -49,8 +49,8 @@ TEST(EditorPluginTest, RetainsPolicyAfterPluginDestructionAndSeparatesApps) {
         auto& importer = first.GetWorld().GetResource<SceneImportService>();
         auto& other    = second.GetWorld().GetResource<SceneImportService>();
         EXPECT_NE(&importer, &other);
-        const auto first_scene  = importer.Import("assets/test/test.usda");
-        const auto second_scene = other.Import("assets/test/test.usda");
+        const auto first_scene  = importer.Import("tests/fixtures/test.usda");
+        const auto second_scene = other.Import("tests/fixtures/test.usda");
         ASSERT_TRUE(first_scene);
         ASSERT_TRUE(second_scene);
         const auto first_material  = FirstMaterial(*first_scene);
@@ -72,8 +72,8 @@ TEST(EditorPluginTest, CookContextBelongsToEachImport) {
     auto&             importer = app.GetWorld().GetResource<SceneImportService>();
     EditorCookContext first_context;
     EditorCookContext second_context;
-    const auto        first_scene  = importer.Import("assets/test/test.usda", {.cook_context = &first_context});
-    const auto        second_scene = importer.Import("assets/test/test.usda", {.cook_context = &second_context});
+    const auto        first_scene  = importer.Import("tests/fixtures/test.usda", {.cook_context = &first_context});
+    const auto        second_scene = importer.Import("tests/fixtures/test.usda", {.cook_context = &second_context});
     ASSERT_TRUE(first_scene);
     ASSERT_TRUE(second_scene);
     const auto first_material  = FirstMaterial(*first_scene);
@@ -86,10 +86,10 @@ TEST(EditorPluginTest, CookContextBelongsToEachImport) {
     EXPECT_EQ(second_context.FindMaterialSourceInfo(*first_material), nullptr);
     {
         EditorCookContext temporary;
-        ASSERT_TRUE(importer.Import("assets/test/test.usda", {.cook_context = &temporary}));
+        ASSERT_TRUE(importer.Import("tests/fixtures/test.usda", {.cook_context = &temporary}));
     }
     // The previous context has expired; importing without one must not reuse it.
-    ASSERT_TRUE(importer.Import("assets/test/test.usda"));
+    ASSERT_TRUE(importer.Import("tests/fixtures/test.usda"));
     first_context.Clear();
     EXPECT_NE(second_context.FindMaterialSourceInfo(*second_material), nullptr);
 }

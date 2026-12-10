@@ -14,7 +14,7 @@ INSTANTIATE_TEST_SUITE_P(Targets, RenderShaderLayoutTest,
 
 TEST_P(RenderShaderLayoutTest, PbrFrameInstanceAndDrawRecords) {
     gfx::ShaderCompiler compiler("PBR record ABI");
-    const auto          program = compiler.LoadProgram({.modules = {{.name = "pbr_forward"}}}, GetParam());
+    const auto          program = compiler.LoadProgram({.modules = {{.name = "pbr_forward", .path = "engine://shaders/render/pbr_forward.slang"}}}, GetParam());
     EXPECT_NO_THROW(render::pbr::ValidateShaderLayouts(*program));
 }
 
@@ -27,7 +27,7 @@ import {};
 struct Material : IMaterial {{
     static void evaluate(SurfaceInput input, MaterialContext context, inout Surface surface) {{}}
 }};
-)", shell))}, {.name = shell}}}, GetParam());
+)", shell))}, {.name = shell, .path = std::format("engine://shaders/render/{}.slang", shell)}}}, GetParam());
         if (std::string_view(shell) == "pbr_forward") render::pbr::ValidateShaderLayouts(*program);
         else render::toon::ValidateShaderLayouts(*program);
         const std::array<std::pmr::string, 1> types{"Material"};
@@ -35,39 +35,39 @@ struct Material : IMaterial {{
         if (std::string_view(shell) == "toon_forward")
             EXPECT_NO_THROW(program->Compile("VSOutline", gfx::ShaderType::Vertex, types));
     }
-    const auto deferred = compiler.LoadProgram({.modules = {{.name = "deferred_gbuffer"}}}, GetParam());
+    const auto deferred = compiler.LoadProgram({.modules = {{.name = "deferred_gbuffer", .path = "engine://shaders/render/deferred_gbuffer.slang"}}}, GetParam());
     render::deferred::passes::GBuffer::ValidateShaderLayout(*deferred);
     EXPECT_NO_THROW(deferred->Compile("VSMain", gfx::ShaderType::Vertex));
 }
 
 TEST_P(RenderShaderLayoutTest, ToonFrameInstanceDrawAndResolveRecords) {
     gfx::ShaderCompiler compiler("Toon record ABI");
-    const auto          program = compiler.LoadProgram({.modules = {{.name = "toon_forward"}}}, GetParam());
+    const auto          program = compiler.LoadProgram({.modules = {{.name = "toon_forward", .path = "engine://shaders/render/toon_forward.slang"}}}, GetParam());
     EXPECT_NO_THROW(render::toon::ValidateShaderLayouts(*program));
-    const auto resolve = compiler.LoadProgram({.modules = {{.name = "toon_resolve"}}}, GetParam());
+    const auto resolve = compiler.LoadProgram({.modules = {{.name = "toon_resolve", .path = "engine://shaders/render/toon_resolve.slang"}}}, GetParam());
     EXPECT_NO_THROW(render::toon::ValidateResolveShaderLayout(*resolve));
 }
 
 TEST_P(RenderShaderLayoutTest, SkinningAndBlendShapeRecords) {
     gfx::ShaderCompiler compiler("Skinning record ABI");
-    const auto          program = compiler.LoadProgram({.modules = {{.name = "skinning"}}}, GetParam());
+    const auto          program = compiler.LoadProgram({.modules = {{.name = "skinning", .path = "engine://shaders/render/skinning.slang"}}}, GetParam());
     EXPECT_NO_THROW(render::ValidateSkinShaderLayouts(*program));
     EXPECT_NO_THROW(program->Compile("main", gfx::ShaderType::Compute));
 }
 
 TEST_P(RenderShaderLayoutTest, DeferredViewInstanceDrawHeaderLightArrayAndDebugRecords) {
     gfx::ShaderCompiler compiler("Deferred record ABI");
-    const auto          gbuffer = compiler.LoadProgram({.modules = {{.name = "deferred_gbuffer"}}}, GetParam());
+    const auto          gbuffer = compiler.LoadProgram({.modules = {{.name = "deferred_gbuffer", .path = "engine://shaders/render/deferred_gbuffer.slang"}}}, GetParam());
     EXPECT_NO_THROW(render::deferred::passes::GBuffer::ValidateShaderLayout(*gbuffer));
-    const auto lighting = compiler.LoadProgram({.modules = {{.name = "deferred_lighting"}}}, GetParam());
+    const auto lighting = compiler.LoadProgram({.modules = {{.name = "deferred_lighting", .path = "engine://shaders/render/deferred_lighting.slang"}}}, GetParam());
     EXPECT_NO_THROW(render::deferred::passes::DeferredLighting::ValidateShaderLayout(*lighting));
-    const auto debug = compiler.LoadProgram({.modules = {{.name = "deferred_debug"}}}, GetParam());
+    const auto debug = compiler.LoadProgram({.modules = {{.name = "deferred_debug", .path = "engine://shaders/render/deferred_debug.slang"}}}, GetParam());
     EXPECT_NO_THROW(render::deferred::passes::GBufferDebugView::ValidateShaderLayout(*debug));
 }
 
 TEST_P(RenderShaderLayoutTest, DeferredMaterialDataMatchesRuntimeBindingPacking) {
     gfx::ShaderCompiler compiler("Deferred material ABI");
-    const auto          program = compiler.LoadProgram({.modules = {{.name = "deferred_gbuffer"}}}, GetParam());
+    const auto          program = compiler.LoadProgram({.modules = {{.name = "deferred_gbuffer", .path = "engine://shaders/render/deferred_gbuffer.slang"}}}, GetParam());
     // The actual CPU packing authority is MaterialPass::bindings, not a C++ struct.
     const std::pmr::vector<asset::MaterialBinding> bindings{
         {"base_color", math::Color::White()},

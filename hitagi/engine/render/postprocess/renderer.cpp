@@ -54,11 +54,11 @@ void ValidateShaderLayout(const gfx::ShaderProgram& program) {
 }
 PostProcessRenderer::PostProcessRenderer(gfx::Device& device, gfx::BindlessUtils& bindings, gfx::ShaderCompiler& compiler) {
     if (device.device_type != gfx::Device::Type::Mock)
-        ValidateShaderLayout(*compiler.LoadProgram({.modules = {{.name = "post_process"}}}, device.device_type == gfx::Device::Type::DX12 ? gfx::ShaderTarget::DXIL : device.device_type == gfx::Device::Type::Metal ? gfx::ShaderTarget::Metal
+        ValidateShaderLayout(*compiler.LoadProgram({.modules = {{.name = "post_process", .path = "engine://shaders/render/post_process.slang"}}}, device.device_type == gfx::Device::Type::DX12 ? gfx::ShaderTarget::DXIL : device.device_type == gfx::Device::Type::Metal ? gfx::ShaderTarget::Metal
                                                                                                                                                                                                                      : gfx::ShaderTarget::SPIRV));
     std::pmr::vector<std::shared_ptr<gfx::Shader>> shaders;
     for (auto type : {gfx::ShaderType::Vertex, gfx::ShaderType::Pixel})
-        shaders.emplace_back(gfx::Shader::Create(device, compiler, {.type = type, .entry = type == gfx::ShaderType::Vertex ? "VSMain" : "PSMain", .program = {.modules = {{.name = "post_process"}}}}));
+        shaders.emplace_back(gfx::Shader::Create(device, compiler, {.type = type, .entry = type == gfx::ShaderType::Vertex ? "VSMain" : "PSMain", .program = {.modules = {{.name = "post_process", .path = "engine://shaders/render/post_process.slang"}}}}));
     m_Pipeline = gfx::RenderPipeline::Create(device, bindings, {.name = "PostProcess", .rasterization_state = {.cull_mode = gfx::CullMode::None}, .render_format = gfx::Format::R32G32B32A32_FLOAT}, shaders);
 }
 auto PostProcessRenderer::Build(rg::RenderGraph& graph, PostProcessRequest request) -> rg::TextureHandle {

@@ -15,7 +15,7 @@ INSTANTIATE_TEST_SUITE_P(Targets, UiShaderLayoutTest,
 
 TEST_P(UiShaderLayoutTest, ReflectValidateAndCompileBothEntries) {
     gfx::ShaderCompiler compiler("UI ABI");
-    const auto          program = compiler.LoadProgram({.modules = {{.name = "ui"}}}, GetParam());
+    const auto          program = compiler.LoadProgram({.modules = {{.name = "ui", .path = "engine://shaders/gui/ui.slang"}}}, GetParam());
     EXPECT_NO_THROW(gui::ValidateUiShaderLayouts(*program));
     EXPECT_EQ(program->ReflectStorageStruct("UiPrimitive").stride, 192u);
     EXPECT_EQ(program->ReflectStorageStruct("GpuUiPrimitive").stride, 240u);
@@ -119,9 +119,9 @@ TEST(FreeTypeFontTest, OwnsMemoryFallbackChainAndMeasuresLatinAndCjk) {
     {
         core::IOService files;
         // The primary Latin-only face must fall back to SC for Chinese.
-        ASSERT_TRUE(font->AddFont(files.SyncOpenAndReadBinary("assets/fonts/Hasklig-Regular.otf")));
-        ASSERT_TRUE(font->AddFont(files.SyncOpenAndReadBinary("assets/fonts/NotoSansSC-Regular.otf")));
-        ASSERT_TRUE(font->AddFont(files.SyncOpenAndReadBinary("assets/fonts/NotoSansJP-Regular.otf")));
+        ASSERT_TRUE(font->AddFont(files.SyncOpenAndReadBinary("engine://fonts/Hasklig-Regular.otf")));
+        ASSERT_TRUE(font->AddFont(files.SyncOpenAndReadBinary("engine://fonts/NotoSansSC-Regular.otf")));
+        ASSERT_TRUE(font->AddFont(files.SyncOpenAndReadBinary("engine://fonts/NotoSansJP-Regular.otf")));
     }  // IO snapshots/cache have been destroyed; faces must still own their bytes.
     gui::GlyphAtlas atlas(512, 512, font);
     const auto      metrics = font->Metrics(18);
@@ -208,16 +208,16 @@ protected:
         return std::to_integer<unsigned>(pixels.GetData()[(y * 128 + x) * 4 + channel]);
     }
 };
-INSTANTIATE_TEST_SUITE_P(Backends, UiGpuRenderTest, ::testing::Values(
 #ifdef _WIN32
-                                                        gfx::Device::Type::DX12,
+INSTANTIATE_TEST_SUITE_P(Backends, UiGpuRenderTest, ::testing::Values(gfx::Device::Type::DX12, gfx::Device::Type::Vulkan));
+#else
+INSTANTIATE_TEST_SUITE_P(Backends, UiGpuRenderTest, ::testing::Values(gfx::Device::Type::Vulkan));
 #endif
-                                                        gfx::Device::Type::Vulkan));
 
 TEST_P(UiGpuRenderTest, FreeTypeLatinAndChineseCoverageMatchesGpuReadback) {
     core::IOService files;
     auto            font = std::make_shared<gui::FreeTypeFontRasterizer>();
-    ASSERT_TRUE(font->AddFont(files.SyncOpenAndReadBinary("assets/fonts/NotoSansSC-Regular.otf")));
+    ASSERT_TRUE(font->AddFont(files.SyncOpenAndReadBinary("engine://fonts/NotoSansSC-Regular.otf")));
     gui::GlyphAtlas atlas(256, 256, font);
     gui::UiDrawData data{.display_size = {128, 128}};
     atlas.EmitText(data, "USD Viewer\n场景", {4, 4}, 18, math::Color::White());

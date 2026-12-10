@@ -90,7 +90,7 @@ TEST(ShaderLayoutTest, BindlessHandleAndMetadataMatchShaderRecords) {
     };
     gfx::ShaderCompiler compiler("Bindless record ABI");
     for (const auto target : {gfx::ShaderTarget::DXIL, gfx::ShaderTarget::SPIRV, gfx::ShaderTarget::Metal}) {
-        const auto program = compiler.LoadProgram({.modules = {{.name = "bindless"}}}, target);
+        const auto program = compiler.LoadProgram({.modules = {{.name = "bindless", .path = "engine://shaders/core/bindless.slang"}}}, target);
         EXPECT_NO_THROW(program->ReflectStorageStruct("hitagi::BindlessHandle").Validate(handle_fields, sizeof(gfx::BindlessHandle)));
         EXPECT_NO_THROW(program->ReflectStorageStruct("hitagi::BindlessMetaInfo").Validate(meta_fields, sizeof(gfx::BindlessMetaInfo)));
     }

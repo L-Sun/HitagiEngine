@@ -133,10 +133,10 @@ void ValidateShaderLayouts(const gfx::ShaderProgram& program) {
 }
 DirectionalShadowRenderer::DirectionalShadowRenderer(const asset::ResourceLoadContext& context) : m_Context(context) {
     if (context.device.device_type != gfx::Device::Type::Mock)
-        ValidateShaderLayouts(*context.shader_compiler.LoadProgram({.modules = {{.name = "shadow_depth"}}}, context.device.device_type == gfx::Device::Type::DX12 ? gfx::ShaderTarget::DXIL : context.device.device_type == gfx::Device::Type::Metal ? gfx::ShaderTarget::Metal
+        ValidateShaderLayouts(*context.shader_compiler.LoadProgram({.modules = {{.name = "shadow_depth", .path = "engine://shaders/render/shadow_depth.slang"}}}, context.device.device_type == gfx::Device::Type::DX12 ? gfx::ShaderTarget::DXIL : context.device.device_type == gfx::Device::Type::Metal ? gfx::ShaderTarget::Metal
                                                                                                                                                                                                                                                      : gfx::ShaderTarget::SPIRV));
     std::pmr::vector<std::shared_ptr<gfx::Shader>> shaders;
-    shaders.emplace_back(gfx::Shader::Create(context.device, context.shader_compiler, {.type = gfx::ShaderType::Vertex, .entry = "VSMain", .program = {.modules = {{.name = "shadow_depth"}}}}));
+    shaders.emplace_back(gfx::Shader::Create(context.device, context.shader_compiler, {.type = gfx::ShaderType::Vertex, .entry = "VSMain", .program = {.modules = {{.name = "shadow_depth", .path = "engine://shaders/render/shadow_depth.slang"}}}}));
     m_Pipeline = gfx::RenderPipeline::Create(context.device, context.bindings, {.name = "DirectionalShadow", .vertex_input_layout = shaders.front()->GetVertexLayout(), .rasterization_state = {.cull_mode = gfx::CullMode::None}, .depth_stencil_state = {.depth_test_enable = true, .depth_write_enable = true, .depth_compare_op = gfx::CompareOp::Less}, .render_format = gfx::Format::UNKNOWN, .depth_stencil_format = gfx::Format::D32_FLOAT}, shaders);
 }
 auto DirectionalShadowRenderer::Build(rg::RenderGraph& graph, const DirectionalShadowRequest& request) -> DirectionalShadowResult {

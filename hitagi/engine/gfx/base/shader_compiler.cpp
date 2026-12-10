@@ -25,7 +25,23 @@ struct ShaderCompilerState {
     SlangPtr<sl::IGlobalSession> global;
 #endif
     std::shared_ptr<spdlog::logger> logger;
-    std::filesystem::path           precompiled_dir = "assets/shaders/precompiled";
+    const core::IOService*          io              = nullptr;
+    std::filesystem::path           precompiled_dir = core::IOService::DefaultEngineAssetRoot() / "shaders/precompiled";
+
+    [[nodiscard]] auto ResolvePath(const std::filesystem::path& path) const -> std::filesystem::path {
+        if (io) return io->ResolvePath(path);
+        const auto generic = path.generic_string();
+        const auto sep     = generic.find("://");
+        if (sep == std::string::npos || sep < 2) return path;
+        const std::string_view scheme(generic.data(), sep);
+        if (scheme != "engine") {
+            throw std::invalid_argument(std::format("ShaderCompiler has no IOService mounted to resolve '{}://'", scheme));
+        }
+        std::string_view rel(generic.data() + sep + 3, generic.size() - (sep + 3));
+        while (!rel.empty() && rel.front() == '/') rel.remove_prefix(1);
+        const auto root = core::IOService::DefaultEngineAssetRoot();
+        return rel.empty() ? root : (root / std::filesystem::path(rel)).lexically_normal();
+    }
 
 #if !defined(__ANDROID__)
     void Check(int result, const SlangPtr<sl::IBlob>& diagnostics, std::string_view operation) const {
@@ -72,7 +88,7 @@ private:
 
 class ShaderCompiler {
 public:
-    explicit ShaderCompiler(std::string_view name);
+    explicit ShaderCompiler(std::string_view name, const core::IOService* io = nullptr);
 
     [[nodiscard]] bool HasLiveCompiler() const noexcept {
 #if defined(__ANDROID__)
@@ -281,11 +297,18 @@ void ReflectVertexInput(sl::VariableLayoutReflection* variable, std::uint32_t pa
 }
 #endif
 
-ShaderCompiler::ShaderCompiler(std::string_view name) : m_State(std::make_shared<ShaderCompilerState>()) {
+ShaderCompiler::ShaderCompiler(std::string_view name, const core::IOService* io) : m_State(std::make_shared<ShaderCompilerState>()) {
     m_State->logger = utils::try_create_logger(std::format("ShaderCompiler{}", utils::add_parentheses(name)));
+    m_State->io     = io;
 #if !defined(__ANDROID__)
     m_State->Check(sl::createGlobalSession(m_State->global.writeRef()), {}, "create global session");
 #endif
+}
+
+auto ReadShaderFileText(const std::filesystem::path& path) -> std::string {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("Shader file not found: " + path.string());
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 }
 
 auto ShaderCompiler::LoadProgram(const ShaderProgramDesc& desc, ShaderTarget target, bool force_optimize) const -> std::shared_ptr<ShaderProgram> {
@@ -294,22 +317,43 @@ auto ShaderCompiler::LoadProgram(const ShaderProgramDesc& desc, ShaderTarget tar
     std::scoped_lock lock(m_State->mutex);
     for (std::size_t i = 0; i < desc.modules.size(); ++i) {
         const auto& m = desc.modules[i];
-        program->m_ModuleNames.push_back(m.name.empty() ? std::format("module_{}", i) : std::string(m.name));
+        if (!m.name.empty()) {
+            program->m_ModuleNames.emplace_back(m.name);
+        } else if (!m.path.empty()) {
+            program->m_ModuleNames.emplace_back(m.path.stem().string());
+        } else {
+            program->m_ModuleNames.emplace_back(std::format("module_{}", i));
+        }
     }
 #if defined(__ANDROID__)
     (void)target;
     (void)force_optimize;
     return program;
 #else
-    std::vector<std::string> paths;
-    paths.emplace_back("assets/shaders");
-    for (const auto& module : desc.modules) {
-        if (!module.path.empty()) paths.emplace_back(module.path.parent_path().string());
+    // Explicit paths only: no global search-path list. Sibling imports resolve strictly inside each explicitly supplied
+    // module's own parent directory; the fixed engine core ABI module (bindless.slang) is pre-loaded directly by path.
+    std::vector<std::filesystem::path> resolved_paths(desc.modules.size());
+    std::vector<std::string>           sibling_dirs;
+    const auto                         add_dir = [&](const std::filesystem::path& p) {
+        if (p.empty()) return;
+        auto s = p.string();
+        if (std::ranges::find(sibling_dirs, s) == sibling_dirs.end()) sibling_dirs.emplace_back(std::move(s));
+    };
+    for (std::size_t i = 0; i < desc.modules.size(); ++i) {
+        const auto& m = desc.modules[i];
+        if (!m.path.empty()) {
+            resolved_paths[i] = m_State->ResolvePath(m.path);
+            add_dir(resolved_paths[i].parent_path());
+        } else if (m.source_code.empty()) {
+            throw std::invalid_argument(std::format(
+                "File shader module '{}' requires an explicit path (no implicit search paths)",
+                program->m_ModuleNames[i]));
+        }
     }
     std::vector<const char*> search_paths;
-    search_paths.reserve(paths.size());
-    for (const auto& path : paths)
-        search_paths.emplace_back(path.c_str());
+    search_paths.reserve(sibling_dirs.size());
+    for (const auto& dir : sibling_dirs) search_paths.emplace_back(dir.c_str());
+
     const sl::PreprocessorMacroDesc      macro{.name = "HITAGI_SPIRV", .value = target != ShaderTarget::DXIL ? "1" : "0"};
     std::vector<sl::CompilerOptionEntry> options = {
         {.name = sl::CompilerOptionName::VulkanUseEntryPointName, .value = {.kind = sl::CompilerOptionValueKind::Int, .intValue0 = 1}},
@@ -334,7 +378,7 @@ auto ShaderCompiler::LoadProgram(const ShaderProgramDesc& desc, ShaderTarget tar
         .targets                  = &target_desc,
         .targetCount              = 1,
         .defaultMatrixLayoutMode  = interop::slang_row_major,
-        .searchPaths              = search_paths.data(),
+        .searchPaths              = search_paths.empty() ? nullptr : search_paths.data(),
         .searchPathCount          = static_cast<std::uint32_t>(search_paths.size()),
         .preprocessorMacros       = &macro,
         .preprocessorMacroCount   = 1,
@@ -344,22 +388,52 @@ auto ShaderCompiler::LoadProgram(const ShaderProgramDesc& desc, ShaderTarget tar
     m_State->Check(m_State->global->createSession(session_desc, program->m_Session.writeRef()), {}, "create session");
 
     std::unordered_set<std::string> names;
-    for (std::size_t i = 0; i < desc.modules.size(); ++i) {
-        const auto&       source = desc.modules[i];
-        const std::string name   = program->m_ModuleNames[i];
+    bool                            has_bindless_module = false;
+    for (const auto& name : program->m_ModuleNames) {
         if (!names.insert(name).second) throw std::invalid_argument("Duplicate shader module name: " + name);
-        SlangPtr<sl::IBlob> diagnostics;
-        sl::IModule*        module = nullptr;
-        if (source.source_code.empty()) {
-            if (source.name.empty()) throw std::invalid_argument("File modules require an import name");
-            module = program->m_Session->loadModule(name.c_str(), diagnostics.writeRef());
-        } else {
-            const auto path = source.path.empty() ? name + ".slang" : source.path.string();
-            module          = program->m_Session->loadModuleFromSourceString(name.c_str(), path.c_str(), source.source_code.c_str(), diagnostics.writeRef());
-        }
-        m_State->Check(module ? 0 : -1, diagnostics, "load module " + name);
-        program->m_Modules.emplace_back(module);
+        if (name == "bindless") has_bindless_module = true;
     }
+
+    // Pre-load the single fixed engine core ABI module (bindless.slang) by explicit path unless already in desc.modules.
+    if (!has_bindless_module) {
+        const auto bindless_path = m_State->ResolvePath("engine://shaders/core/bindless.slang");
+        const auto bindless_code = ReadShaderFileText(bindless_path);
+        const auto bindless_str  = bindless_path.string();
+        SlangPtr<sl::IBlob> diagnostics;
+        auto*               bindless_mod = program->m_Session->loadModuleFromSourceString(
+            "bindless", bindless_str.c_str(), bindless_code.c_str(), diagnostics.writeRef());
+        m_State->Check(bindless_mod ? 0 : -1, diagnostics, "load core module bindless");
+    }
+
+    // Pass 1: load explicit file-backed modules first so in-memory specialization modules can import them without search.
+    std::vector<sl::IModule*> loaded(desc.modules.size(), nullptr);
+    for (std::size_t i = 0; i < desc.modules.size(); ++i) {
+        const auto& source = desc.modules[i];
+        if (!source.source_code.empty()) continue;
+        const auto& name     = program->m_ModuleNames[i];
+        const auto  code     = ReadShaderFileText(resolved_paths[i]);
+        const auto  path_str = resolved_paths[i].string();
+        SlangPtr<sl::IBlob> diagnostics;
+        auto*               module = program->m_Session->loadModuleFromSourceString(
+            name.c_str(), path_str.c_str(), code.c_str(), diagnostics.writeRef());
+        m_State->Check(module ? 0 : -1, diagnostics, "load module " + name);
+        loaded[i] = module;
+    }
+
+    // Pass 2: load in-memory source modules in caller order.
+    for (std::size_t i = 0; i < desc.modules.size(); ++i) {
+        const auto& source = desc.modules[i];
+        if (source.source_code.empty()) continue;
+        const auto& name     = program->m_ModuleNames[i];
+        const auto  path_str = resolved_paths[i].empty() ? (name + ".slang") : resolved_paths[i].string();
+        SlangPtr<sl::IBlob> diagnostics;
+        auto*               module = program->m_Session->loadModuleFromSourceString(
+            name.c_str(), path_str.c_str(), source.source_code.c_str(), diagnostics.writeRef());
+        m_State->Check(module ? 0 : -1, diagnostics, "load module " + name);
+        loaded[i] = module;
+    }
+
+    program->m_Modules = std::move(loaded);
     return program;
 #endif
 }
@@ -408,7 +482,8 @@ void ShaderCompiler::ExportPrecompiledSpirv(const ShaderDesc& desc, const std::f
 
 auto ShaderCompiler::ReflectVertexLayout(const ShaderDesc& desc) const -> VertexLayout {
 #if defined(__ANDROID__)
-    const auto path = m_State->precompiled_dir / (PrecompiledKey(desc) + ".hspv");
+    std::scoped_lock lock(m_State->mutex);
+    const auto       path = m_State->ResolvePath(m_State->precompiled_dir) / (PrecompiledKey(desc) + ".hspv");
     return LoadPrecompiledFile(path).vertex_layout;
 #else
     auto reflect = [&](ShaderTarget target) {
@@ -500,7 +575,7 @@ auto ShaderProgram::Compile(std::string_view entry, ShaderType stage,
     std::scoped_lock lock(m_State->mutex);
 #if defined(__ANDROID__)
     const auto key  = ShaderCompiler::PrecompiledKey(m_ModuleNames, entry, stage, specialization_types);
-    const auto path = m_State->precompiled_dir / (key + ".hspv");
+    const auto path = m_State->ResolvePath(m_State->precompiled_dir) / (key + ".hspv");
     return ShaderCompiler::LoadPrecompiledFile(path);
 #else
     const auto          linked = Link(entry, stage, specialization_types);

@@ -97,7 +97,7 @@ TEST_P(RenderInstancingGpuTest, PbrToonDeferredRenderEveryInstanceAndIsolateOver
     const asset::ResourceLoadContext   context{*device, queues, *bindings, compiler};
     render::pbr::PbrRenderer           pbr(context);
     render::toon::ToonRenderer         toon(context, {.supersampling = false});
-    render::deferred::DeferredRenderer deferred(*device, queues, *bindings, compiler, files, "assets/shaders");
+    render::deferred::DeferredRenderer deferred(*device, queues, *bindings, compiler, files, "engine://shaders/render");
     for (unsigned mode = 0; mode < 6; ++mode) {
         const auto material = [mode](math::Color color) {
             if (mode == 0) return instancing_test::PbrMaterial(color);

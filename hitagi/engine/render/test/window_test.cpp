@@ -142,6 +142,6 @@ TEST_P(WindowRendererTest, SharedContextPresentsDeferredAndRetainsFrameAcrossRes
     auto                bindings = gfx::BindlessUtils::Create(*device);
     gfx::ShaderCompiler compiler("WindowDeferredTest");
     core::IOService     file_io;
-    ExerciseWindow<render::deferred::RenderDrawItem, render::deferred::DeferredRenderer>(*app, *device, queues, *bindings, *device, queues, *bindings, compiler, file_io, "assets/shaders");
+    ExerciseWindow<render::deferred::RenderDrawItem, render::deferred::DeferredRenderer>(*app, *device, queues, *bindings, *device, queues, *bindings, compiler, file_io, "engine://shaders/render");
 }
 }  // namespace renderer_window_test

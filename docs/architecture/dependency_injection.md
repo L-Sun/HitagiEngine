@@ -55,7 +55,7 @@ hitagi::App app(runtime, "AssetTool");
 app.AddPlugin(hitagi::UsdImportPlugin{.assets = assets, .jobs = runtime.Jobs()});
 auto& importer = app.GetWorld().GetResource<hitagi::SceneImportService>();
 hitagi::EditorCookContext document_sources;
-auto scene = importer.Import("assets/test/test.usda", {.cook_context = &document_sources});
+auto scene = importer.Import("tests/fixtures/test.usda", {.cook_context = &document_sources});
 ```
 
 `UsdImportPolicy` owns the configured material getter/processor callbacks and

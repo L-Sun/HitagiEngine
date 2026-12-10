@@ -101,10 +101,10 @@ UiRenderer::UiRenderer(gfx::Device& device, gfx::BindlessUtils& bindings, const 
         const auto target = device.device_type == gfx::Device::Type::DX12    ? gfx::ShaderTarget::DXIL
                             : device.device_type == gfx::Device::Type::Metal ? gfx::ShaderTarget::Metal
                                                                              : gfx::ShaderTarget::SPIRV;
-        ValidateUiShaderLayouts(*compiler.LoadProgram({.modules = {{.name = "ui"}}}, target));
+        ValidateUiShaderLayouts(*compiler.LoadProgram({.modules = {{.name = "ui", .path = "engine://shaders/gui/ui.slang"}}}, target));
     }
-    m_Vs      = gfx::Shader::Create(device, compiler, {.name = "ui-vs", .type = gfx::ShaderType::Vertex, .entry = "VSMain", .program = {.modules = {{.name = "ui"}}}});
-    m_Ps      = gfx::Shader::Create(device, compiler, {.name = "ui-ps", .type = gfx::ShaderType::Pixel, .entry = "PSMain", .program = {.modules = {{.name = "ui"}}}});
+    m_Vs      = gfx::Shader::Create(device, compiler, {.name = "ui-vs", .type = gfx::ShaderType::Vertex, .entry = "VSMain", .program = {.modules = {{.name = "ui", .path = "engine://shaders/gui/ui.slang"}}}});
+    m_Ps      = gfx::Shader::Create(device, compiler, {.name = "ui-ps", .type = gfx::ShaderType::Pixel, .entry = "PSMain", .program = {.modules = {{.name = "ui", .path = "engine://shaders/gui/ui.slang"}}}});
     m_Linear  = gfx::Sampler::Create(device, bindings, {.name = "ui-linear", .mag_filter = gfx::FilterMode::Linear, .min_filter = gfx::FilterMode::Linear, .mipmap_filter = gfx::FilterMode::Linear, .max_lod = 0, .compare_op = gfx::CompareOp::Always});
     m_Nearest = gfx::Sampler::Create(device, bindings, {.name = "ui-nearest", .max_lod = 0, .compare_op = gfx::CompareOp::Always});
 }

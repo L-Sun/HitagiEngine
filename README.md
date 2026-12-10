@@ -33,7 +33,9 @@ Platform status: Windows is the primary target. One CI workflow uses a matrix fo
 | [hitagi/editor/](hitagi/editor) | Editor Framework: USD import, material graphs, and asset cooking |
 | [hitagi/interop/](hitagi/interop) | Module bridges for third-party dependencies (`interop.<library>`) |
 | [hitagi/engine/render/](hitagi/engine/render) | PBR, Toon and deferred renderer resources/plugins; shared render execution and material pass templates |
-| [assets/](assets) | Shaders, fonts, materials, scenes, and cooked assets |
+| [hitagi/engine/assets/](hitagi/engine/assets) | Engine built-in shaders (`core/`, `render/`, `gui/`) and default UI fonts (`engine://`) |
+| [examples/](examples) | Self-contained example apps (e.g. `usd-viewer`), each with its own `assets/` (`game://`) |
+| [tests/fixtures/](tests/fixtures) | Unit/golden test scenes and image fixtures |
 | [docs/](docs) | Architecture, asset, and development documentation |
 | [tools/](tools) | Blender extension for static-mesh USD export, import, and validation |
 | [xmake/](xmake) | Local package recipes, rules, and build scripts |

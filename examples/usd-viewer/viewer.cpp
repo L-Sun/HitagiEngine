@@ -182,7 +182,7 @@ namespace hitagi::examples {
 
 auto LoadViewerFonts(core::IOService& files) -> std::shared_ptr<const gui::IFontRasterizer> {
     auto font = std::make_shared<gui::FreeTypeFontRasterizer>();
-    for (const auto* path : {"assets/fonts/NotoSansSC-Regular.otf", "assets/fonts/NotoSansJP-Regular.otf", "assets/fonts/Hasklig-Regular.otf"})
+    for (const auto* path : {"engine://fonts/NotoSansSC-Regular.otf", "engine://fonts/NotoSansJP-Regular.otf", "engine://fonts/Hasklig-Regular.otf"})
         font->AddFont(files.SyncOpenAndReadBinary(path));
     return font;
 }

@@ -253,7 +253,7 @@ auto ToonMaterialDefaults() -> asset::MaterialParameters { return CreateToonMate
 
 auto ToonForwardPassTemplate() -> asset::MaterialPassTemplate {
     return {.contract = std::pmr::string(kToonForwardContract),
-            .shell    = {.name = "toon_forward"},
+            .shell    = {.name = "toon_forward", .path = "engine://shaders/render/toon_forward.slang"},
             .stages   = {{.type = gfx::ShaderType::Vertex, .entry = "VSMain"},
                          {.type = gfx::ShaderType::Pixel, .entry = "PSMain"}},
             .pipeline = {.assembly_state       = {.primitive = gfx::PrimitiveTopology::TriangleList},
@@ -371,7 +371,7 @@ ToonRenderer::ToonRenderer(const asset::ResourceLoadContext& load_context, ToonS
                                                                                                                                            })),
       m_Settings(settings) {
     if (m_Device.device_type == gfx::Device::Type::Mock || !m_LoadContext.shader_compiler.HasLiveCompiler()) return;
-    ValidateShaderLayouts(*m_LoadContext.shader_compiler.LoadProgram({.modules = {{.name = "toon_forward"}}}, m_Device.device_type == gfx::Device::Type::DX12 ? gfx::ShaderTarget::DXIL : m_Device.device_type == gfx::Device::Type::Metal ? gfx::ShaderTarget::Metal
+    ValidateShaderLayouts(*m_LoadContext.shader_compiler.LoadProgram({.modules = {{.name = "toon_forward", .path = "engine://shaders/render/toon_forward.slang"}}}, m_Device.device_type == gfx::Device::Type::DX12 ? gfx::ShaderTarget::DXIL : m_Device.device_type == gfx::Device::Type::Metal ? gfx::ShaderTarget::Metal
                                                                                                                                                                                                                                            : gfx::ShaderTarget::SPIRV));
 }
 
@@ -727,11 +727,11 @@ auto ToonRenderer::BuildUnifiedPass(rg::RenderGraph& graph, const RenderRequest&
 auto ToonRenderer::Resolve(rg::RenderGraph& graph, const RenderResult& source, rg::TextureHandle target) -> RenderResult {
     if (!m_ResolvePipeline) {
         if (m_Device.device_type != gfx::Device::Type::Mock && m_LoadContext.shader_compiler.HasLiveCompiler())
-            ValidateResolveShaderLayout(*m_LoadContext.shader_compiler.LoadProgram({.modules = {{.name = "toon_resolve"}}}, m_Device.device_type == gfx::Device::Type::DX12 ? gfx::ShaderTarget::DXIL : m_Device.device_type == gfx::Device::Type::Metal ? gfx::ShaderTarget::Metal
+            ValidateResolveShaderLayout(*m_LoadContext.shader_compiler.LoadProgram({.modules = {{.name = "toon_resolve", .path = "engine://shaders/render/toon_resolve.slang"}}}, m_Device.device_type == gfx::Device::Type::DX12 ? gfx::ShaderTarget::DXIL : m_Device.device_type == gfx::Device::Type::Metal ? gfx::ShaderTarget::Metal
                                                                                                                                                                                                                                                          : gfx::ShaderTarget::SPIRV));
         std::pmr::vector<std::shared_ptr<gfx::Shader>> shaders;
         for (const auto type : {gfx::ShaderType::Vertex, gfx::ShaderType::Pixel}) {
-            shaders.emplace_back(gfx::Shader::Create(m_Device, m_LoadContext.shader_compiler, {.name = "ToonResolve", .type = type, .entry = type == gfx::ShaderType::Vertex ? "VSMain" : "PSMain", .program = {.modules = {{.name = "toon_resolve"}}}}));
+            shaders.emplace_back(gfx::Shader::Create(m_Device, m_LoadContext.shader_compiler, {.name = "ToonResolve", .type = type, .entry = type == gfx::ShaderType::Vertex ? "VSMain" : "PSMain", .program = {.modules = {{.name = "toon_resolve", .path = "engine://shaders/render/toon_resolve.slang"}}}}));
         }
         m_ResolvePipeline = gfx::RenderPipeline::Create(m_Device, m_LoadContext.bindings,
                                                         {.name = "ToonResolve", .rasterization_state = {.cull_mode = gfx::CullMode::None}, .depth_stencil_state = {.depth_test_enable = true, .depth_write_enable = true, .depth_compare_op = gfx::CompareOp::Always}, .render_format = gfx::Format::R8G8B8A8_UNORM, .depth_stencil_format = gfx::Format::D32_FLOAT}, shaders);

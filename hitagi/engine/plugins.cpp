@@ -44,7 +44,7 @@ struct AssetPlugin {
 
     core::IOService&      files;
     core::JobSystem&      jobs;
-    std::filesystem::path root = "assets";
+    std::filesystem::path root{};
 };
 struct AudioPlugin {
     void Build(App& app) const {
@@ -91,12 +91,19 @@ struct DefaultPlugins {
 #else
         gfx::Device::Type::Vulkan;
 #endif
-    std::filesystem::path asset_root = "assets";
+    std::filesystem::path asset_root{};
     void                  Build(App& app) const {
         auto config    = platform;
         config.surface = backend == gfx::Device::Type::Metal ? platform::Surface::Metal : platform::Surface::Vulkan;
-        app.AddPlugins(TimePlugin{}, PlatformPlugin{.config = config}, gfx::GraphicsPlugin{.backend = backend},
-                       AssetPlugin{.files = runtime.IO(), .jobs = runtime.Jobs(), .root = asset_root}, DebugPlugin{});
+        if (!asset_root.empty()) {
+            runtime.IO().Mount("game", asset_root);
+        }
+        app.AddPlugins(
+            TimePlugin{},
+            PlatformPlugin{.config = config},
+            gfx::GraphicsPlugin{.backend = backend, .io = &runtime.IO()},
+            AssetPlugin{.files = runtime.IO(), .jobs = runtime.Jobs(), .root = asset_root},
+            DebugPlugin{});
     }
 };
 }  // namespace hitagi

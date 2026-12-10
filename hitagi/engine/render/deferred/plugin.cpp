@@ -13,7 +13,7 @@ export namespace hitagi::render::deferred {
 struct DeferredPlugin {
     asset::ResourceLoadContext resources;
     core::IOService&           files;
-    std::filesystem::path      shader_dir = "assets/shaders";
+    std::filesystem::path      shader_dir = "engine://shaders/render";
     void                       Build(App& app) const;
 };
 

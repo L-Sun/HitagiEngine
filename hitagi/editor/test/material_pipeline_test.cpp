@@ -156,7 +156,7 @@ TEST(MaterialGraphCompilerTest, RequiresMatchingContractDefaults) {
     EXPECT_FLOAT_EQ(std::get<float>(result.pass.bindings[0].default_value), 0.5f);
 }
 TEST_F(EditorMaterialCookTest, CookedMaterialRoundTripPreservesParametersAndPasses) {
-    const std::filesystem::path base_texture_path{"assets/test/test.png"};
+    const std::filesystem::path base_texture_path{"tests/fixtures/test.png"};
     const auto                  base_texture = std::make_shared<Texture>(base_texture_path, MakeFileImageLoader(file_io, base_texture_path), "base");
     MaterialPass                gbuffer_pass{
         .pass_contract = "GBuffer",
@@ -174,12 +174,12 @@ TEST_F(EditorMaterialCookTest, CookedMaterialRoundTripPreservesParametersAndPass
         std::pmr::vector<MaterialPass>{std::move(gbuffer_pass)},
         "BinaryCookedMaterial");
 
-    const auto cooked = CookEditorMaterial(EditorMaterial{.material = material}, EditorCookOptions{.asset_root_path = "assets"});
+    const auto cooked = CookEditorMaterial(EditorMaterial{.material = material}, EditorCookOptions{.asset_root_path = "tests/fixtures"});
     ASSERT_FALSE(cooked.Empty());
     EXPECT_TRUE(IsCookedBinary(cooked.Span<std::byte>()));
 
-    AssetService asset_manager(file_io, job_system, "assets");
-    const auto   loaded = asset_manager.LoadCookedMaterial(cooked, "assets");
+    AssetService asset_manager(file_io, job_system, "tests/fixtures");
+    const auto   loaded = asset_manager.LoadCookedMaterial(cooked, "tests/fixtures");
     ASSERT_TRUE(loaded);
     EXPECT_EQ(loaded->GetName(), "BinaryCookedMaterial");
 
@@ -206,7 +206,7 @@ TEST_F(EditorMaterialCookTest, CookedMaterialRoundTripPreservesParametersAndPass
     const auto loaded_texture = loaded->GetParameter<std::shared_ptr<Texture>>("base_color_texture");
     ASSERT_TRUE(loaded_texture);
     ASSERT_TRUE(*loaded_texture);
-    EXPECT_EQ((*loaded_texture)->GetPath().generic_string(), "assets/test/test.png");
+    EXPECT_EQ((*loaded_texture)->GetPath().generic_string(), "tests/fixtures/test.png");
     const auto loaded_null_texture = loaded->GetParameter<std::shared_ptr<Texture>>("missing_texture");
     ASSERT_TRUE(loaded_null_texture);
     EXPECT_EQ(*loaded_null_texture, nullptr);
@@ -220,20 +220,20 @@ TEST_F(EditorMaterialCookTest, CookedMaterialRoundTripPreservesParametersAndPass
 }
 
 TEST_F(EditorMaterialCookTest, ContractTextureDefaultsRoundTripThroughRegistry) {
-    const std::filesystem::path path{"assets/test/test.png"};
+    const std::filesystem::path path{"tests/fixtures/test.png"};
     const auto                  texture  = std::make_shared<Texture>(path, MakeFileImageLoader(file_io, path), "default");
     const auto                  material = std::make_shared<Material>(
         MaterialParameters{{.name = "albedo", .value = texture}},
         std::pmr::vector<MaterialPass>{{.pass_contract = "Forward", .bindings = {{"albedo", texture}}}});
-    const auto   cooked = CookEditorMaterial(EditorMaterial{.material = material}, {.asset_root_path = "assets"});
-    AssetService manager(file_io, job_system, "assets");
-    const auto   loaded = manager.LoadCookedMaterial(cooked, "assets");
+    const auto   cooked = CookEditorMaterial(EditorMaterial{.material = material}, {.asset_root_path = "tests/fixtures"});
+    AssetService manager(file_io, job_system, "tests/fixtures");
+    const auto   loaded = manager.LoadCookedMaterial(cooked, "tests/fixtures");
     ASSERT_TRUE(loaded);
     const MaterialPass* pass = loaded->FindPass("Forward");
     ASSERT_NE(pass, nullptr);
     const auto default_texture = std::get<std::shared_ptr<Texture>>(pass->bindings[0].default_value);
     ASSERT_TRUE(default_texture);
-    EXPECT_EQ(default_texture->GetPath().generic_string(), "assets/test/test.png");
+    EXPECT_EQ(default_texture->GetPath().generic_string(), "tests/fixtures/test.png");
     EXPECT_EQ(default_texture, loaded->GetParameter<std::shared_ptr<Texture>>("albedo").value());
 
     core::Buffer     old_version(cooked.GetDataSize(), cooked.GetData());
@@ -241,7 +241,7 @@ TEST_F(EditorMaterialCookTest, ContractTextureDefaultsRoundTripThroughRegistry) 
     std::memcpy(&header, old_version.GetData(), sizeof(header));
     header.version = kCookedVersion - 1;
     std::memcpy(old_version.GetData(), &header, sizeof(header));
-    EXPECT_THROW(manager.LoadCookedMaterial(old_version, "assets"), std::runtime_error);
+    EXPECT_THROW(manager.LoadCookedMaterial(old_version, "tests/fixtures"), std::runtime_error);
 }
 
 TEST_F(EditorMaterialCookTest, CookPreservesSlangModulesAndSpecializationTypes) {
@@ -250,8 +250,8 @@ TEST_F(EditorMaterialCookTest, CookPreservesSlangModulesAndSpecializationTypes) 
         .type                 = gfx::ShaderType::Pixel,
         .entry                = "shade",
         .program              = {.modules = {
-                                     {.name = "material_types", .source_code = "public struct Material {}", .path = "assets/shaders/material_types.slang"},
-                                     {.name = "material_pass", .source_code = "import material_types;", .path = "assets/shaders/material_pass.slang"},
+                                     {.name = "material_types", .source_code = "public struct Material {}", .path = "tests/fixtures/shaders/material_types.slang"},
+                                     {.name = "material_pass", .source_code = "import material_types;", .path = "tests/fixtures/shaders/material_pass.slang"},
                                  }},
         .specialization_types = {"Material"},
     };
@@ -260,9 +260,9 @@ TEST_F(EditorMaterialCookTest, CookPreservesSlangModulesAndSpecializationTypes) 
         std::pmr::vector<std::shared_ptr<asset::Shader>>{std::make_shared<asset::Shader>(shader_desc)});
     const auto   material = std::make_shared<Material>(MaterialParameters{},
                                                        std::pmr::vector<MaterialPass>{{.pass_contract = "Forward", .pipeline = pipeline}});
-    const auto   cooked   = CookEditorMaterial(EditorMaterial{.material = material}, {.asset_root_path = "assets"});
-    AssetService manager(file_io, job_system, "assets");
-    const auto   loaded = manager.LoadCookedMaterial(cooked, "assets");
+    const auto   cooked   = CookEditorMaterial(EditorMaterial{.material = material}, {.asset_root_path = "tests/fixtures"});
+    AssetService manager(file_io, job_system, "tests/fixtures");
+    const auto   loaded = manager.LoadCookedMaterial(cooked, "tests/fixtures");
     ASSERT_TRUE(loaded);
     const auto* pass = loaded->FindPass("Forward");
     ASSERT_NE(pass, nullptr);
@@ -326,12 +326,12 @@ TEST_F(EditorMaterialCookTest, CookedSceneRoundTripPreservesVertexDataBitExact) 
     (void)scene->GetWorld().GetEntityManager().Create(asset::Transform(mat4f::identity()), asset::RelationShip{}, asset::MetaInfo("light"), asset::LightComponent{});
     scene->GetWorld().Update(job_system);
 
-    const auto cooked = CookEditorScene(*scene, EditorCookOptions{.asset_root_path = "assets"});
+    const auto cooked = CookEditorScene(*scene, EditorCookOptions{.asset_root_path = "tests/fixtures"});
     ASSERT_FALSE(cooked.Empty());
     EXPECT_TRUE(IsCookedBinary(cooked.Span<std::byte>()));
 
-    AssetService asset_manager(file_io, job_system, "assets");
-    const auto   loaded = asset_manager.LoadCookedScene(cooked, "assets");
+    AssetService asset_manager(file_io, job_system, "tests/fixtures");
+    const auto   loaded = asset_manager.LoadCookedScene(cooked, "tests/fixtures");
     ASSERT_TRUE(loaded);
     ASSERT_EQ(loaded->GetWorld().GetEntityManager().GetEntities<asset::MeshComponent>().size(), 1);
     ASSERT_EQ(loaded->GetWorld().GetEntityManager().GetEntities<asset::CameraComponent>().size(), 1);
@@ -653,8 +653,8 @@ TEST_F(EditorMaterialCookTest, VertexLayoutIsCookedWithoutMutatingPipelineDefini
     EXPECT_EQ(clone->FindPass("Test")->pipeline, pipeline);
     auto bytes = CookEditorMaterial({.material = material});
     EXPECT_TRUE(pipeline->GetDesc().vertex_input_layout.empty());
-    AssetService manager(file_io, job_system, "assets");
-    auto         loaded = manager.LoadCookedMaterial(bytes, "assets");
+    AssetService manager(file_io, job_system, "tests/fixtures");
+    auto         loaded = manager.LoadCookedMaterial(bytes, "tests/fixtures");
     const auto&  layout = loaded->FindPass("Test")->pipeline->GetDesc().vertex_input_layout;
     ASSERT_EQ(layout.size(), 1);
     EXPECT_EQ(layout[0].semantic, "POSITION0");
@@ -673,7 +673,7 @@ TEST_F(EditorMaterialCookTest, VertexLayoutIsCookedWithoutMutatingPipelineDefini
     desc.blend_state.blend_constants             = vec4f(0.25f);
     auto        explicit_pipeline                = std::make_shared<asset::RenderPipeline>(desc, std::pmr::vector{shader});
     auto        explicit_material                = std::make_shared<Material>(MaterialParameters{}, std::pmr::vector<MaterialPass>{{.pass_contract = "Test", .pipeline = explicit_pipeline}});
-    auto        restored                         = manager.LoadCookedMaterial(CookEditorMaterial({.material = explicit_material}), "assets");
+    auto        restored                         = manager.LoadCookedMaterial(CookEditorMaterial({.material = explicit_material}), "tests/fixtures");
     const auto& attr                             = restored->FindPass("Test")->pipeline->GetDesc().vertex_input_layout[0];
     EXPECT_EQ(attr.binding, 3u);
     EXPECT_EQ(attr.offset, 8u);

@@ -95,7 +95,7 @@ TEST(UiAtlasIntegration, FreeTypeFractionalDpiKeepsLabelsInsideTheirClip) {
     UiTestHost      host;
     core::IOService files;
     auto            font = std::make_shared<gui::FreeTypeFontRasterizer>();
-    ASSERT_TRUE(font->AddFont(files.SyncOpenAndReadBinary("assets/fonts/NotoSansSC-Regular.otf")));
+    ASSERT_TRUE(font->AddFont(files.SyncOpenAndReadBinary("engine://fonts/NotoSansSC-Regular.otf")));
     gui::GlyphAtlas           atlas(512, 512, font);
     gui::GlyphAtlasTextShaper shaper(atlas);
     gui::UiContext            ui(host, &shaper);

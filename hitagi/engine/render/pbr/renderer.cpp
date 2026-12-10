@@ -256,7 +256,7 @@ auto PbrMaterialDefaults() -> asset::MaterialParameters {
 auto PbrForwardPassTemplate() -> asset::MaterialPassTemplate {
     return {
         .contract = std::pmr::string(kPbrForwardContract),
-        .shell    = {.name = "pbr_forward"},
+        .shell    = {.name = "pbr_forward", .path = "engine://shaders/render/pbr_forward.slang"},
         .stages   = {{.type = gfx::ShaderType::Vertex, .entry = "VSMain"}, {.type = gfx::ShaderType::Pixel, .entry = "PSMain"}},
         .pipeline = {
             .assembly_state      = {.primitive = gfx::PrimitiveTopology::TriangleList},
@@ -283,7 +283,7 @@ PbrRenderer::PbrRenderer(const asset::ResourceLoadContext& load_context)
                                                                                                                                                .mipmap_filter = gfx::FilterMode::Linear,
                                                                                                                                            })) {
     if (m_Device.device_type == gfx::Device::Type::Mock) return;
-    ValidateShaderLayouts(*m_LoadContext.shader_compiler.LoadProgram({.modules = {{.name = "pbr_forward"}}}, m_Device.device_type == gfx::Device::Type::DX12 ? gfx::ShaderTarget::DXIL : m_Device.device_type == gfx::Device::Type::Metal ? gfx::ShaderTarget::Metal
+    ValidateShaderLayouts(*m_LoadContext.shader_compiler.LoadProgram({.modules = {{.name = "pbr_forward", .path = "engine://shaders/render/pbr_forward.slang"}}}, m_Device.device_type == gfx::Device::Type::DX12 ? gfx::ShaderTarget::DXIL : m_Device.device_type == gfx::Device::Type::Metal ? gfx::ShaderTarget::Metal
                                                                                                                                                                                                                                           : gfx::ShaderTarget::SPIRV));
 }
 

@@ -250,7 +250,7 @@ TEST_P(SkinningRendererTest, AllRenderersKeepSharedMeshInstanceStreamsAndSubmitt
             scene.GetWorld().Update(jobs);
         };
         if (deferred) {
-            render::deferred::DeferredRenderer            renderer(*device, queues, *bindings, compiler, file_io, "assets/shaders");
+            render::deferred::DeferredRenderer            renderer(*device, queues, *bindings, compiler, file_io, "engine://shaders/render");
             render::RenderContext                         rendering(*device, queues, *bindings);
             std::vector<render::deferred::RenderDrawItem> items;
             for (auto entity : instances) items.emplace_back(render::deferred::RenderDrawItem::FromEntity(entity));

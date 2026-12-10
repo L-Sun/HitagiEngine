@@ -108,7 +108,7 @@ auto GpuSkinning::BuildPalette(rg::RenderGraph& graph, const asset::ResourceLoad
         count > std::numeric_limits<std::uint32_t>::max()) throw std::invalid_argument("Invalid GPU palette binding");
     if (!m_PalettePipeline) {
         auto shader = gfx::Shader::Create(context.device, context.shader_compiler,
-            {.name = "SkinPalette", .type = gfx::ShaderType::Compute, .entry = "main", .program = {.modules = {{.name = "skin_palette"}}}});
+            {.name = "SkinPalette", .type = gfx::ShaderType::Compute, .entry = "main", .program = {.modules = {{.name = "skin_palette", .path = "engine://shaders/render/skin_palette.slang"}}}});
         if (!shader) throw std::runtime_error("Skin palette shader compilation failed");
         m_PalettePipeline = gfx::ComputePipeline::Create(context.device, context.bindings, {.name = "SkinPalette"}, shader);
     }
@@ -196,7 +196,7 @@ void GpuSkinning::BuildBatch(rg::RenderGraph& graph, const asset::ResourceLoadCo
 
     if (!m_Pipeline) {
         auto shader = gfx::Shader::Create(context.device, context.shader_compiler,
-            {.name = "Skinning", .type = gfx::ShaderType::Compute, .entry = "main", .program = {.modules = {{.name = "skinning"}}}});
+            {.name = "Skinning", .type = gfx::ShaderType::Compute, .entry = "main", .program = {.modules = {{.name = "skinning", .path = "engine://shaders/render/skinning.slang"}}}});
         if (!shader) throw std::runtime_error("Skinning shader compilation failed");
         m_Pipeline = gfx::ComputePipeline::Create(context.device, context.bindings, {.name = "Skinning"}, shader);
     }
@@ -388,7 +388,7 @@ auto GpuSkinning::Build(rg::RenderGraph& graph, const asset::ResourceLoadContext
         throw std::invalid_argument("Invalid GPU skin pose");
     if (!m_Pipeline) {
         auto shader = gfx::Shader::Create(context.device, context.shader_compiler,
-            {.name = "Skinning", .type = gfx::ShaderType::Compute, .entry = "main", .program = {.modules = {{.name = "skinning"}}}});
+            {.name = "Skinning", .type = gfx::ShaderType::Compute, .entry = "main", .program = {.modules = {{.name = "skinning", .path = "engine://shaders/render/skinning.slang"}}}});
         if (!shader) throw std::runtime_error("Skinning shader compilation failed");
         m_Pipeline = gfx::ComputePipeline::Create(context.device, context.bindings, {.name = "Skinning"}, shader);
     }

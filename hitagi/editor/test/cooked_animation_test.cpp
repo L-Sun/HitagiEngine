@@ -141,7 +141,7 @@ class CookedAnimationTest : public testing::Test {
 protected:
     core::IOService files;
     core::JobSystem jobs;
-    AssetService    manager{files, jobs, "assets"};
+    AssetService    manager{files, jobs, "tests/fixtures"};
 };
 
 TEST_F(CookedAnimationTest, SharedAssetsIndependentInstancesAndHierarchyRoundTrip) {
@@ -396,7 +396,7 @@ TEST_F(CookedAnimationTest, CurrentSnapshotPreservesMaterialOverridesAndComponen
     Find(*scene, "camera").Get<Transform>().position              = {3, 4, 5};
     Find(*scene, "light").Get<LightComponent>().intensity         = 7;
     const auto  cooked                                            = CookEditorScene(*scene, {.scene_state = SceneCookState::Current});
-    auto        restored                                          = manager.LoadCookedScene(cooked, "assets");
+    auto        restored                                          = manager.LoadCookedScene(cooked, "tests/fixtures");
     const auto& a                                                 = Find(*restored, "mesh0").Get<MeshComponent>();
     const auto& b                                                 = Find(*restored, "mesh1").Get<MeshComponent>();
     EXPECT_EQ(a.mesh, b.mesh);
@@ -410,7 +410,7 @@ TEST_F(CookedAnimationTest, CurrentSnapshotPreservesMaterialOverridesAndComponen
     EXPECT_FLOAT_EQ(Find(*restored, "light").Get<LightComponent>().intensity, 7);
     auto& overrides = Find(*scene, "mesh0").Get<MeshComponent>().material_overrides;
     overrides       = {nullptr};
-    auto fallback   = manager.LoadCookedScene(CookEditorScene(*scene), "assets");
+    auto fallback   = manager.LoadCookedScene(CookEditorScene(*scene), "tests/fixtures");
     EXPECT_EQ(Find(*fallback, "mesh0").Get<MeshComponent>().material_overrides[0], nullptr);
     overrides = {material, clone};
     EXPECT_THROW(CookEditorScene(*scene), std::runtime_error);

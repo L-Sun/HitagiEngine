@@ -56,7 +56,7 @@ TEST(ShadowMathTest, TexelSnappingIsStableAndRejectsInvalidInputs) {
 TEST(ShadowShaderTest, AllTargetLayoutsAndDepthEntries) {
     gfx::ShaderCompiler compiler("Shadow ABI");
     for (auto target : {gfx::ShaderTarget::DXIL, gfx::ShaderTarget::SPIRV, gfx::ShaderTarget::Metal}) {
-        auto program = compiler.LoadProgram({.modules = {{.name = "shadow_depth"}}}, target);
+        auto program = compiler.LoadProgram({.modules = {{.name = "shadow_depth", .path = "engine://shaders/render/shadow_depth.slang"}}}, target);
         EXPECT_NO_THROW(ValidateShaderLayouts(*program));
         EXPECT_NO_THROW(program->Compile("VSMain", gfx::ShaderType::Vertex));
     }
@@ -95,11 +95,17 @@ float4 PSMain(float4 p:SV_Position):SV_Target {
     float shadow=directionalShadowPCF(b.atlas,params,world,floor(p.x/64)+.5);
     return float4(shadow,shadow,shadow,1);
 })";
+    const gfx::ShaderProgramDesc receiver_program{
+        .modules = {
+            {.name = "shadow_sampling", .path = "engine://shaders/render/shadow_sampling.slang"},
+            {.name = "shadow_receiver", .source_code = source},
+        },
+    };
     // Compile PCF entry for the Metal shader target as well; no Metal device on Windows.
-    auto metal = compiler.LoadProgram({.modules = {{.source_code = source}}}, gfx::ShaderTarget::Metal);
+    auto metal = compiler.LoadProgram(receiver_program, gfx::ShaderTarget::Metal);
     EXPECT_NO_THROW(metal->Compile("PSMain", gfx::ShaderType::Pixel));
     std::pmr::vector<std::shared_ptr<gfx::Shader>> shaders;
-    for (auto type : {gfx::ShaderType::Vertex, gfx::ShaderType::Pixel}) shaders.emplace_back(gfx::Shader::Create(*device, compiler, {.type = type, .entry = type == gfx::ShaderType::Vertex ? "VSMain" : "PSMain", .program = {.modules = {{.source_code = source}}}}));
+    for (auto type : {gfx::ShaderType::Vertex, gfx::ShaderType::Pixel}) shaders.emplace_back(gfx::Shader::Create(*device, compiler, {.type = type, .entry = type == gfx::ShaderType::Vertex ? "VSMain" : "PSMain", .program = receiver_program}));
     auto                  pipeline = gfx::RenderPipeline::Create(*device, *bindings, {.rasterization_state = {.cull_mode = gfx::CullMode::None}, .render_format = gfx::Format::R32G32B32A32_FLOAT}, shaders);
     auto                  output   = gfx::Texture::Create(*device, queues, *bindings, {.width = 256, .height = 64, .format = gfx::Format::R32G32B32A32_FLOAT, .usages = gfx::TextureUsageFlags::RenderTarget | gfx::TextureUsageFlags::CopySrc});
     const auto            args     = graph.Create(gfx::GPUBufferDesc{.size = utils::align(sizeof(ShadowSampleBindings), gfx::GPUBuffer::GetStorageViewRequirements(*device).size_alignment), .usages = gfx::GPUBufferUsageFlags::MapWrite | gfx::GPUBufferUsageFlags::StorageRead});

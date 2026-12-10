@@ -36,7 +36,7 @@ namespace hitagi::asset {
 using CookedTextureResolver = std::function<std::shared_ptr<Texture>(const std::filesystem::path& path, std::string_view name)>;
 
 auto ResolveCookedPath(const std::filesystem::path& path, const std::filesystem::path& root) -> std::filesystem::path {
-    if (path.empty() || path.is_absolute() || root.empty()) return path;
+    if (path.empty() || path.is_absolute() || core::IOService::HasMountScheme(path) || root.empty()) return path;
     if (std::filesystem::exists(path)) return path;
     return root / path;
 }

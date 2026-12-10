@@ -2,7 +2,7 @@
 
 The `gui` module exports nine partitions: primitive, ui_types, glyph_atlas, freetype_font,
 layout, motion, text_edit, ui_context and gpu_renderer. Controls, layout, input
-and animation are C++23; `assets/shaders/ui.slang` shades instanced GPU primitives.
+and animation are C++23; `hitagi/engine/assets/shaders/gui/ui.slang` shades instanced GPU primitives.
 
 The host advances `hid::InputState` once, calls `UiContext::BeginFrame`, declares
 controls and consumes their results, then calls `EndFrame`. Hit testing uses the

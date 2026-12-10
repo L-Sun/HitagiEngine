@@ -15,6 +15,6 @@ float visibility = directionalShadowPCF(
 
 The function selects the cascade by positive camera view distance and performs a 3×3 manual depth comparison. Bias is in normalized shadow depth. Taps clamp to the selected tile, preventing adjacent cascade leakage; positions outside the covered frustum return full visibility.
 
-The atlas deliberately uses the existing `Texture2D` bindless load contract (`assets/shaders/bindless.slang`), avoiding a new array texture/compare-sampler ABI across DX12, Vulkan and Metal. Tile resolution is 4–8192, with total atlas width limited to 16384 (four cascades therefore allow at most 4096 per tile). The pass uses a true depth-only graphics pipeline (`render_format = Format::UNKNOWN`, vertex shader only) and a depth-only RenderGraph pass with no color attachment.
+The atlas deliberately uses the existing `Texture2D` bindless load contract (`hitagi/engine/assets/shaders/core/bindless.slang`), avoiding a new array texture/compare-sampler ABI across DX12, Vulkan and Metal. Tile resolution is 4–8192, with total atlas width limited to 16384 (four cascades therefore allow at most 4096 per tile). The pass uses a true depth-only graphics pipeline (`render_format = Format::UNKNOWN`, vertex shader only) and a depth-only RenderGraph pass with no color attachment.
 
 `ValidateShaderLayouts` checks all CPU mirrors against Slang scalar storage reflection. Tests compile DXIL, SPIR-V and Metal shader targets; real device readback is exercised on DX12 and Vulkan. A Metal shader-target test is not a Metal device execution test.

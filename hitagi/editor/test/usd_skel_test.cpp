@@ -266,7 +266,7 @@ TEST(UsdSkelImportTest, SharedClipKeepsIndependentPlayersAndUnweightedMeshStaysS
 TEST(UsdSkelImportTest, CookedRoundTripRetainsDifferentClipsAndSharedMeshBindings) {
     core::IOService     files;
     core::JobSystem     jobs;
-    asset::AssetService manager(files, jobs, "assets");
+    asset::AssetService manager(files, jobs, "tests/fixtures");
     auto                source = UsdSceneImporter{}.Import(jobs, usd_skel_test::Write("usd-skel-cook-meters.usda", usd_skel_test::Source()));
     const auto          cooked = CookEditorScene(*source);
     const auto          path   = std::filesystem::path("temp/htgc/skinned.hcscene");

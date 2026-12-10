@@ -354,11 +354,10 @@ TEST_P(RenderGraphFramesTest, RecordingFailureDrainsEarlierSubmissionsAndAllowsR
     EXPECT_NO_THROW(graph.Execute());
 }
 
-INSTANTIATE_TEST_SUITE_P(Backends, RenderGraphFramesTest, Values(
-    Device::Type::Mock,
 #ifdef _WIN32
-    Device::Type::DX12,
+INSTANTIATE_TEST_SUITE_P(Backends, RenderGraphFramesTest, Values(Device::Type::Mock, Device::Type::DX12, Device::Type::Vulkan));
+#else
+INSTANTIATE_TEST_SUITE_P(Backends, RenderGraphFramesTest, Values(Device::Type::Mock, Device::Type::Vulkan));
 #endif
-    Device::Type::Vulkan));
 
 }  // namespace hitagi::rg::test
