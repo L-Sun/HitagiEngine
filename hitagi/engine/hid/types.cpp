@@ -1,4 +1,5 @@
 export module hid:types;
+import interop.magic_enum;
 import std;
 import math;
 
@@ -201,3 +202,9 @@ enum class VirtualKeyCode {
 };
 
 }  // namespace hitagi::hid
+
+template <>
+struct magic_enum::customize::enum_range<hitagi::hid::VirtualKeyCode> {
+    static constexpr int min = 0;
+    static constexpr int max = 255;
+};
