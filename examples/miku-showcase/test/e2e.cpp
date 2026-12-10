@@ -284,8 +284,8 @@ void CookAndroidAssetPack(core::Runtime& runtime, const std::filesystem::path& s
     Require(std::filesystem::is_regular_file(scene_path), "Source USD scene not found: " + scene_path.string());
     const auto miku_dir = out_dir / "assets" / "miku";
     const auto tex_dir  = miku_dir / "textures";
-    const auto spv_dir  = out_dir / "assets" / "shaders" / "precompiled";
-    const auto font_dir = out_dir / "assets" / "fonts";
+    const auto spv_dir  = out_dir / "hitagi" / "engine" / "assets" / "shaders" / "precompiled";
+    const auto font_dir = out_dir / "hitagi" / "engine" / "assets" / "fonts";
     std::filesystem::create_directories(tex_dir);
     std::filesystem::create_directories(spv_dir);
     std::filesystem::create_directories(font_dir);
@@ -351,14 +351,14 @@ void CookAndroidAssetPack(core::Runtime& runtime, const std::filesystem::path& s
     }
 
     // 3. Export all 10 precompiled SPIR-V .hspv shaders needed by MikuShowcase on Android Vulkan.
-    gfx::ShaderCompiler compiler("AndroidShaderCooker");
+    gfx::ShaderCompiler compiler("AndroidShaderCooker", &runtime.IO());
     std::vector<gfx::ShaderDesc> shaders{
-        {.name = "UI.VS", .type = gfx::ShaderType::Vertex, .entry = "VSMain", .program = {.modules = {{.name = "ui"}}}},
-        {.name = "UI.PS", .type = gfx::ShaderType::Pixel, .entry = "PSMain", .program = {.modules = {{.name = "ui"}}}},
-        {.name = "SkinPalette", .type = gfx::ShaderType::Compute, .entry = "main", .program = {.modules = {{.name = "skin_palette"}}}},
-        {.name = "Skinning", .type = gfx::ShaderType::Compute, .entry = "main", .program = {.modules = {{.name = "skinning"}}}},
-        {.name = "ToonResolve.VS", .type = gfx::ShaderType::Vertex, .entry = "VSMain", .program = {.modules = {{.name = "toon_resolve"}}}},
-        {.name = "ToonResolve.PS", .type = gfx::ShaderType::Pixel, .entry = "PSMain", .program = {.modules = {{.name = "toon_resolve"}}}},
+        {.name = "UI.VS", .type = gfx::ShaderType::Vertex, .entry = "VSMain", .program = {.modules = {{.name = "ui", .path = "engine://shaders/gui/ui.slang"}}}},
+        {.name = "UI.PS", .type = gfx::ShaderType::Pixel, .entry = "PSMain", .program = {.modules = {{.name = "ui", .path = "engine://shaders/gui/ui.slang"}}}},
+        {.name = "SkinPalette", .type = gfx::ShaderType::Compute, .entry = "main", .program = {.modules = {{.name = "skin_palette", .path = "engine://shaders/render/skin_palette.slang"}}}},
+        {.name = "Skinning", .type = gfx::ShaderType::Compute, .entry = "main", .program = {.modules = {{.name = "skinning", .path = "engine://shaders/render/skinning.slang"}}}},
+        {.name = "ToonResolve.VS", .type = gfx::ShaderType::Vertex, .entry = "VSMain", .program = {.modules = {{.name = "toon_resolve", .path = "engine://shaders/render/toon_resolve.slang"}}}},
+        {.name = "ToonResolve.PS", .type = gfx::ShaderType::Pixel, .entry = "PSMain", .program = {.modules = {{.name = "toon_resolve", .path = "engine://shaders/render/toon_resolve.slang"}}}},
     };
     for (const auto& pass : opaque_passes) {
         if (!pass.pipeline) continue;
@@ -372,7 +372,7 @@ void CookAndroidAssetPack(core::Runtime& runtime, const std::filesystem::path& s
 
     // 4. Copy required fonts & write default server endpoint.
     for (const auto* fname : {"NotoSansSC-Regular.otf", "NotoSansJP-Regular.otf", "Hasklig-Regular.otf"}) {
-        const auto src = std::filesystem::path("assets/fonts") / fname;
+        const auto src = runtime.IO().ResolvePath(std::string("engine://fonts/") + fname);
         if (std::filesystem::is_regular_file(src)) {
             std::filesystem::copy_file(src, font_dir / fname, std::filesystem::copy_options::overwrite_existing);
         }

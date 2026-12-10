@@ -40,7 +40,7 @@ public:
     static constexpr float kF0Min        = 170.0f;
     static constexpr float kF0Max        = 540.0f;
 
-    AcousticCanvasRenderer();
+    AcousticCanvasRenderer() = default;
 
     // Renders ONLY the pure-signal layers (clips, spectral wash, 1:1 waveform bars, F0 curve, timbre ribbons)
     // into an overscanned 1:1 Retina window around [view_start_sec, view_start_sec + view_span_sec].
@@ -416,8 +416,6 @@ inline auto SampleTrackAtSec(const std::vector<float>& v, double local_sec, doub
 }  // namespace hitagi::examples::miku::acoustic_viz_detail
 
 namespace hitagi::examples::miku {
-
-AcousticCanvasRenderer::AcousticCanvasRenderer() = default;
 
 auto AcousticCanvasRenderer::SampleHover(
     std::span<const TimelineClip> clips,

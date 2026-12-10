@@ -475,7 +475,7 @@ struct VoicevoxGuideEngine::Impl {
 };
 
 VoicevoxGuideEngine::VoicevoxGuideEngine() : impl_(std::make_unique<Impl>()) {}
-VoicevoxGuideEngine::~VoicevoxGuideEngine() = default;
+VoicevoxGuideEngine::~VoicevoxGuideEngine() {}
 
 bool VoicevoxGuideEngine::is_ready() const {
     return impl_ && impl_->synth != nullptr;
