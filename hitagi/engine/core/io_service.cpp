@@ -16,29 +16,86 @@ export namespace hitagi::core {
 // Returns owning snapshots: callers may retain data while another thread reloads it.
 class IOService {
 public:
-    IOService() : m_Logger(utils::try_create_logger("IOService")) {}
+    static auto DefaultEngineAssetRoot() -> std::filesystem::path { return "hitagi/engine/assets"; }
+    static auto HasMountScheme(const std::filesystem::path& path) noexcept -> bool {
+        const auto generic = path.generic_string();
+        const auto sep     = generic.find("://");
+        return sep != std::string::npos && sep >= 2;
+    }
+
+    IOService() : m_Logger(utils::try_create_logger("IOService")) {
+        m_Mounts.emplace("engine", DefaultEngineAssetRoot());
+    }
+
+    // Mount a virtual root scheme (e.g. "engine" -> "hitagi/engine/assets", "game" -> "examples/app/assets")
+    // resolved when paths start with "<scheme>://".
+    void Mount(std::string_view scheme, std::filesystem::path root);
+    void Unmount(std::string_view scheme);
+    auto ResolvePath(const std::filesystem::path& path) const -> std::filesystem::path;
+    auto Exists(const std::filesystem::path& path) const -> bool;
+
     auto SyncOpenAndReadBinary(const std::filesystem::path& path) -> Buffer;
     void SaveString(const std::filesystem::path& path, std::string_view text);
     void SaveBuffer(const std::filesystem::path& path, const Buffer& buffer);
     void SaveBuffer(const std::filesystem::path& path, std::span<const std::byte> buffer);
 
 private:
+    auto ResolvePathLocked(const std::filesystem::path& path) const -> std::filesystem::path;
+
     struct CachedFile {
         std::filesystem::file_time_type modified;
         Buffer                          data;
     };
-    std::shared_ptr<spdlog::logger>                  m_Logger;
-    std::mutex                                       m_Mutex;
-    std::pmr::map<std::filesystem::path, CachedFile> m_Cache;
+    std::shared_ptr<spdlog::logger>                       m_Logger;
+    mutable std::mutex                                    m_Mutex;
+    std::map<std::string, std::filesystem::path, std::less<>> m_Mounts;
+    std::pmr::map<std::filesystem::path, CachedFile>      m_Cache;
 };
 
 }  // namespace hitagi::core
 
 namespace hitagi::core {
 
-auto IOService::SyncOpenAndReadBinary(const std::filesystem::path& path) -> Buffer {
-    const auto       key = std::filesystem::absolute(path).lexically_normal();
+void IOService::Mount(std::string_view scheme, std::filesystem::path root) {
+    if (scheme.size() < 2) throw std::invalid_argument("Mount scheme must be at least 2 characters");
     std::scoped_lock lock(m_Mutex);
+    m_Mounts.insert_or_assign(std::string(scheme), std::move(root));
+}
+
+void IOService::Unmount(std::string_view scheme) {
+    std::scoped_lock lock(m_Mutex);
+    if (const auto it = m_Mounts.find(scheme); it != m_Mounts.end()) m_Mounts.erase(it);
+}
+
+auto IOService::ResolvePathLocked(const std::filesystem::path& path) const -> std::filesystem::path {
+    const auto generic = path.generic_string();
+    const auto sep     = generic.find("://");
+    if (sep == std::string::npos || sep < 2) return path;
+
+    const std::string_view scheme(generic.data(), sep);
+    const auto             it = m_Mounts.find(scheme);
+    if (it == m_Mounts.end()) {
+        throw std::invalid_argument(std::format("Unmounted IOService scheme: '{}://'", scheme));
+    }
+    std::string_view rel(generic.data() + sep + 3, generic.size() - (sep + 3));
+    while (!rel.empty() && rel.front() == '/') rel.remove_prefix(1);
+    return rel.empty() ? it->second : (it->second / std::filesystem::path(rel)).lexically_normal();
+}
+
+auto IOService::ResolvePath(const std::filesystem::path& path) const -> std::filesystem::path {
+    std::scoped_lock lock(m_Mutex);
+    return ResolvePathLocked(path);
+}
+
+auto IOService::Exists(const std::filesystem::path& path) const -> bool {
+    const auto resolved = ResolvePath(path);
+    std::error_code ec;
+    return std::filesystem::exists(resolved, ec);
+}
+
+auto IOService::SyncOpenAndReadBinary(const std::filesystem::path& path) -> Buffer {
+    std::scoped_lock lock(m_Mutex);
+    const auto       key = std::filesystem::absolute(ResolvePathLocked(path)).lexically_normal();
     if (!std::filesystem::exists(key)) {
         m_Logger->warn("File does not exist: {}", key.string());
         return {};
@@ -64,8 +121,8 @@ void IOService::SaveBuffer(const std::filesystem::path& path, const Buffer& buff
     SaveBuffer(path, buffer.Span<const std::byte>());
 }
 void IOService::SaveBuffer(const std::filesystem::path& path, std::span<const std::byte> buffer) {
-    const auto       key = std::filesystem::absolute(path).lexically_normal();
     std::scoped_lock lock(m_Mutex);
+    const auto       key = std::filesystem::absolute(ResolvePathLocked(path)).lexically_normal();
     std::ofstream    stream(key, std::ios::binary | std::ios::trunc);
     stream.write(reinterpret_cast<const char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
     stream.close();

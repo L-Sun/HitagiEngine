@@ -113,7 +113,7 @@ TEST_P(DeferredRendererTest, BuildsExplicitFramesAndExtensionsIntoApplicationGra
     auto                   bindings = gfx::BindlessUtils::Create(*device);
     gfx::ShaderCompiler    compiler("Deferred pipeline test");
     core::IOService        file_io;
-    DeferredRenderer       pipeline(*device, queues, *bindings, compiler, file_io, "assets/shaders");
+    DeferredRenderer       pipeline(*device, queues, *bindings, compiler, file_io, "engine://shaders/render");
     rg::RenderGraph        graph(*device, queues, *bindings);
     const gfx::TextureDesc desc{
         .name        = "ApplicationOutput",
@@ -330,7 +330,7 @@ TEST_P(DeferredRendererTest, LightingReadsFirstAndLastLightFromTheExistingFrameB
     auto                     bindings = gfx::BindlessUtils::Create(*device);
     gfx::ShaderCompiler      compiler("Deferred light array layout");
     core::IOService          file_io;
-    passes::DeferredLighting lighting(*device, *bindings, compiler, LoadShaderSource(file_io, "assets/shaders/deferred_lighting.slang"));
+    passes::DeferredLighting lighting(*device, *bindings, compiler, LoadShaderSource(file_io, "engine://shaders/render/deferred_lighting.slang"));
     const auto               make_texture = [&](math::vec4f pixel) {
         // TextureDesc infers 1D when height == 1; the shader samples Texture2D.
         const std::array pixels{pixel, pixel, pixel, pixel};

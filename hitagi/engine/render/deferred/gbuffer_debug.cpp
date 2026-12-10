@@ -1,3 +1,5 @@
+module;
+#include <cstddef>
 export module render:deferred_gbuffer_debug;
 import std;
 import utils;
@@ -13,6 +15,7 @@ export namespace hitagi::render::deferred::passes {
 
 class GBufferDebugView {
 public:
+    static void ValidateShaderLayout(const gfx::ShaderProgram& program);
     GBufferDebugView(gfx::Device& device, gfx::BindlessUtils& bindings, const gfx::ShaderCompiler& compiler, ShaderSource shader);
 
     auto Build(
@@ -56,8 +59,27 @@ private:
 
 namespace hitagi::render::deferred {
 
+void passes::GBufferDebugView::ValidateShaderLayout(const gfx::ShaderProgram& program) {
+    {
+        const std::array fields{
+            gfx::MakeShaderField<decltype(BindlessInfo::gbuffer_albedo)>("gbuffer_albedo", offsetof(BindlessInfo, gbuffer_albedo)),
+            gfx::MakeShaderField<decltype(BindlessInfo::gbuffer_normal)>("gbuffer_normal", offsetof(BindlessInfo, gbuffer_normal)),
+            gfx::MakeShaderField<decltype(BindlessInfo::gbuffer_material)>("gbuffer_material", offsetof(BindlessInfo, gbuffer_material)),
+            gfx::MakeShaderField<decltype(BindlessInfo::gbuffer_emissive)>("gbuffer_emissive", offsetof(BindlessInfo, gbuffer_emissive)),
+            gfx::MakeShaderField<decltype(BindlessInfo::object_material_id)>("object_material_id", offsetof(BindlessInfo, object_material_id)),
+            gfx::MakeShaderField<decltype(BindlessInfo::sampler)>("sampler", offsetof(BindlessInfo, sampler)),
+        };
+        program.ReflectStorageStruct("BindlessInfo").Validate(fields, sizeof(BindlessInfo));
+    }
+}
+
 passes::GBufferDebugView::GBufferDebugView(gfx::Device& device, gfx::BindlessUtils& bindings, const gfx::ShaderCompiler& compiler, ShaderSource shader)
-    : m_Device(device), m_Bindings(bindings), m_ShaderCompiler(compiler), m_Shader(std::move(shader)) {}
+    : m_Device(device), m_Bindings(bindings), m_ShaderCompiler(compiler), m_Shader(std::move(shader)) {
+    if (m_Device.device_type == gfx::Device::Type::Mock) return;
+    const auto target = m_Device.device_type == gfx::Device::Type::DX12 ? gfx::ShaderTarget::DXIL : m_Device.device_type == gfx::Device::Type::Metal ? gfx::ShaderTarget::Metal
+                                                                                                                                                     : gfx::ShaderTarget::SPIRV;
+    ValidateShaderLayout(*m_ShaderCompiler.LoadProgram({.modules = {{.source_code = m_Shader.code, .path = m_Shader.path}}}, target));
+}
 
 void passes::GBufferDebugView::EnsureResources(gfx::Format target_format) {
     if (m_AlbedoPipeline != nullptr &&

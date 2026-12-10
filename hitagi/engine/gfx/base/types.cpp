@@ -1,4 +1,5 @@
 export module gfx.base:types;
+import interop.magic_enum;
 import std;
 import utils;
 import math;
@@ -429,18 +430,22 @@ enum struct TextureLayout : std::uint16_t {
 }  // namespace hitagi::gfx
 
 template <>
-struct hitagi::utils::enable_bitmask_operators<hitagi::gfx::GPUBufferUsageFlags> {
+struct magic_enum::customize::enum_range<hitagi::gfx::GPUBufferUsageFlags> {
     static constexpr bool is_flags = true;
 };
 template <>
-struct hitagi::utils::enable_bitmask_operators<hitagi::gfx::TextureUsageFlags> {
+struct magic_enum::customize::enum_range<hitagi::gfx::TextureUsageFlags> {
     static constexpr bool is_flags = true;
 };
 template <>
-struct hitagi::utils::enable_bitmask_operators<hitagi::gfx::BarrierAccess> {
+struct magic_enum::customize::enum_range<hitagi::gfx::ColorMask> {
     static constexpr bool is_flags = true;
 };
 template <>
-struct hitagi::utils::enable_bitmask_operators<hitagi::gfx::PipelineStage> {
+struct magic_enum::customize::enum_range<hitagi::gfx::BarrierAccess> {
+    static constexpr bool is_flags = true;
+};
+template <>
+struct magic_enum::customize::enum_range<hitagi::gfx::PipelineStage> {
     static constexpr bool is_flags = true;
 };

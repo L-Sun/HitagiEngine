@@ -92,8 +92,7 @@ private:
     auto                                  EntityKey(ecs::Entity entity) const -> std::string;
     void                                  UpdateBounds();
     void                                  ApplyCommand(std::string_view command);
-    void                                  DrainUi();
-    void                                  PublishState();
+    void                                  BuildUi();
     void                                  RenderFrame();
     auto                                  BuildFrame(rg::RenderGraph& graph, rg::TextureHandle output) -> rg::TextureHandle;
     auto                                  Visible(ecs::Entity entity) const -> bool;
@@ -114,9 +113,9 @@ private:
     ecs::Entity                           m_Selected;
     std::string                           m_Error;
     std::string                           m_Status = "Ready";
-    std::string                           m_PublishedState;
-    std::string                           m_PublishedStaticState;
-    std::chrono::steady_clock::time_point m_LastStatePublish{};
+    std::string                           m_Search, m_OpenPath;
+    std::pmr::set<std::pmr::string>        m_Collapsed;
+    bool                                  m_OpenPanel = false;
     float                                 m_Light = 1.0f;
     std::uint64_t                         m_Frame = 0;
     std::array<double, 4>                 m_FrameTimings{};
@@ -137,8 +136,10 @@ private:
     render::toon::ToonRenderer&            m_Toon;
     render::deferred::DeferredRenderer&    m_Deferred;
 
-    gui::GuiContext                  m_Gui;
-    gui::GuiRenderUtils              m_GuiDraw;
+    gui::GlyphAtlas                  m_GlyphAtlas;
+    gui::GlyphAtlasTextShaper        m_TextShaper{m_GlyphAtlas};
+    gui::UiContext                   m_Gui;
+    gui::UiRenderer                  m_GuiDraw;
     math::vec4f                      m_Viewport{};
     std::map<std::string, UiControl> m_Controls;
 };
@@ -179,6 +180,13 @@ struct USDViewerPlugin {
 
 namespace hitagi::examples {
 
+auto LoadViewerFonts(core::IOService& files) -> std::shared_ptr<const gui::IFontRasterizer> {
+    auto font = std::make_shared<gui::FreeTypeFontRasterizer>();
+    for (const auto* path : {"engine://fonts/NotoSansSC-Regular.otf", "engine://fonts/NotoSansJP-Regular.otf", "engine://fonts/Hasklig-Regular.otf"})
+        font->AddFont(files.SyncOpenAndReadBinary(path));
+    return font;
+}
+
 USDViewer::USDViewer(platform::PlatformHost& app, asset::ResourceLoadContext resources, core::IOService& file_io,
                      core::JobSystem& job_system, SceneImportService& importer, render::RenderContext& rendering,
                      render::pbr::PbrRenderer& pbr, render::toon::ToonRenderer& toon, render::deferred::DeferredRenderer& deferred,
@@ -193,13 +201,11 @@ USDViewer::USDViewer(platform::PlatformHost& app, asset::ResourceLoadContext res
       m_Pbr(pbr),
       m_Toon(toon),
       m_Deferred(deferred),
-      m_Gui(app, file_io),
+      m_GlyphAtlas(2048, 2048, LoadViewerFonts(file_io)),
+      m_Gui(app, &m_TextShaper, {.desktop = true, .single_step = deterministic}),
       m_GuiDraw(resources.device, resources.bindings, resources.shader_compiler) {
-    m_Gui.LoadApp("build/pocketjs/ui/usd-viewer.js", "build/pocketjs/ui/usd-viewer.pak",
-                  {.desktop = true, .raster_density = 2, .single_step = deterministic});
     SetRenderer(renderer);
     OpenScene(path);
-    PublishState();
 }
 
 void USDViewer::SetRenderer(RendererType renderer) {
@@ -229,8 +235,7 @@ void USDViewer::PrepareFrame() {
     ZoneScopedNS("Viewer.PrepareFrame", 0);
     m_PhaseStart = std::chrono::steady_clock::now();
     ++m_Frame;
-    m_Gui.PrepareFrame();
-    DrainUi();
+    BuildUi();
     Measure(0);
 }
 
@@ -257,7 +262,7 @@ void USDViewer::UpdateScene() {
     if (m_Scene && m_Viewport.z > 0 && m_Viewport.w > 0) {
         const auto rect = m_Gui.DisplayRect(m_Viewport);
         m_Orbit.Update(m_Camera, input, rect.z / rect.w, rect.w,
-                       !m_Gui.WantsTextInput() && m_Gui.PointerIn(m_Viewport));
+                       !m_Gui.WantsTextInput() && !m_Gui.ConsumedWheel() && m_Gui.PointerIn(m_Viewport));
     }
     Measure(1);
 }
@@ -280,7 +285,6 @@ void USDViewer::PublishFrame() {
             }
         }
     }
-    PublishState();
     Measure(3);
 }
 

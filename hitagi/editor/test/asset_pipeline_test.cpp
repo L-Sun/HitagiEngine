@@ -40,7 +40,7 @@ int main(int argc, char** argv) {
 TEST_F(AssetPipelineTest, MaterialDebugDataExposesSourceAndPassBindings) {
     auto base_color_texture = std::make_shared<asset::Texture>(
         asset::ImageData{.width = 1, .height = 1, .format = gfx::Format::R8G8B8A8_UNORM},
-        "base-color-debug", "assets/test/base_color.png");
+        "base-color-debug", "tests/fixtures/base_color.png");
 
     auto material = std::make_shared<asset::Material>(
         asset::MaterialParameters{
@@ -60,10 +60,10 @@ TEST_F(AssetPipelineTest, MaterialDebugDataExposesSourceAndPassBindings) {
         material,
         MaterialSourceInfo{
             .type                 = MaterialSourceType::Imported,
-            .source_asset         = "assets/test/material_debug.usda",
+            .source_asset         = "tests/fixtures/material_debug.usda",
             .source_material_path = "/Looks/DebugMaterial",
             .source_shader_id     = "TestSurface",
-            .source_texture_paths = {"assets/test/base_color.png"},
+            .source_texture_paths = {"tests/fixtures/base_color.png"},
             .unsupported_inputs   = {"clearcoat"},
         });
 
@@ -72,7 +72,7 @@ TEST_F(AssetPipelineTest, MaterialDebugDataExposesSourceAndPassBindings) {
 
     const auto* source_info = cook_context.FindMaterialSourceInfo(*material);
     ASSERT_NE(source_info, nullptr);
-    EXPECT_EQ(source_info->source_asset, std::filesystem::path("assets/test/material_debug.usda"));
+    EXPECT_EQ(source_info->source_asset, std::filesystem::path("tests/fixtures/material_debug.usda"));
     EXPECT_EQ(source_info->source_shader_id, "TestSurface");
     ASSERT_EQ(source_info->unsupported_inputs.size(), 1);
     EXPECT_EQ(source_info->unsupported_inputs.front(), "clearcoat");
@@ -88,12 +88,12 @@ TEST_F(AssetPipelineTest, MaterialDebugDataExposesSourceAndPassBindings) {
 }
 
 TEST_F(AssetPipelineTest, ImportsUsdSceneWithoutEditorWindow) {
-    asset::AssetService asset_manager(file_io, job_system, "assets");
+    asset::AssetService asset_manager(file_io, job_system, "tests/fixtures");
     auto                scene = ImportEditorScene(
         asset_manager,
         job_system,
-        "assets/test/test.usda",
-        "assets/test",
+        "tests/fixtures/test.usda",
+        "tests/fixtures",
         [&asset_manager](std::string_view name) { return asset_manager.GetMaterial(name); });
 
     ASSERT_TRUE(scene);
@@ -107,7 +107,7 @@ TEST_F(AssetPipelineTest, ImportsUsdTransformOpsIntoColumnVectorMatrices) {
     {
         std::ofstream file(path);
         file << R"USD(#usda 1.0
-(defaultPrim = "Root")
+(defaultPrim = "Root"; metersPerUnit = 1)
 def Xform "Root" {
     double3 xformOp:translate = (10, 0, 0)
     uniform token[] xformOpOrder = ["xformOp:translate"]

@@ -55,15 +55,72 @@ private:
 enum class SceneCookState { Initial,
                             Current };
 
+struct CookedExtensionInput {
+    std::string                        type_id;
+    std::uint32_t                      version      = 1;
+    std::uint32_t                      flags        = asset::kCookedExtensionOptional;
+    asset::ExtensionTargetKind         target_kind  = asset::ExtensionTargetKind::Asset;
+    std::uint32_t                      target_index = asset::kCookedInvalidIndex;
+    std::vector<std::filesystem::path> external_refs;
+    std::vector<std::byte>             payload;
+};
+
+struct CookedSceneIndexMap {
+    const std::unordered_map<ecs::Entity, std::uint32_t>&        nodes;
+    std::span<const std::shared_ptr<asset::Mesh>>                meshes;
+    std::span<const std::shared_ptr<asset::Material>>            materials;
+    std::span<const std::shared_ptr<const asset::Skin>>          skins;
+    std::span<const std::shared_ptr<const asset::AnimationClip>> clips;
+
+    auto NodeIndex(ecs::Entity entity) const -> std::uint32_t {
+        const auto iter = nodes.find(entity);
+        if (iter == nodes.end()) throw std::out_of_range("Entity is not part of the cooked scene.");
+        return iter->second;
+    }
+
+    auto MeshIndex(const std::shared_ptr<asset::Mesh>& mesh) const -> std::uint32_t {
+        const auto iter = std::ranges::find(meshes, mesh);
+        if (iter == meshes.end()) throw std::out_of_range("Mesh is not part of the cooked scene.");
+        return static_cast<std::uint32_t>(iter - meshes.begin());
+    }
+
+    auto MaterialIndex(const std::shared_ptr<asset::Material>& material) const -> std::uint32_t {
+        const auto iter = std::ranges::find(materials, material);
+        if (iter == materials.end()) throw std::out_of_range("Material is not part of the cooked scene.");
+        return static_cast<std::uint32_t>(iter - materials.begin());
+    }
+
+    auto SkinIndex(const std::shared_ptr<const asset::Skin>& skin) const -> std::uint32_t {
+        const auto iter = std::ranges::find(skins, skin);
+        if (iter == skins.end()) throw std::out_of_range("Skin is not part of the cooked scene.");
+        return static_cast<std::uint32_t>(iter - skins.begin());
+    }
+
+    auto ClipIndex(const std::shared_ptr<const asset::AnimationClip>& clip) const -> std::uint32_t {
+        const auto iter = std::ranges::find(clips, clip);
+        if (iter == clips.end()) throw std::out_of_range("AnimationClip is not part of the cooked scene.");
+        return static_cast<std::uint32_t>(iter - clips.begin());
+    }
+};
+
+using EditorSceneExtensionCooker =
+    std::function<void(const asset::Scene&, const CookedSceneIndexMap&, std::vector<CookedExtensionInput>&)>;
+
 struct EditorCookOptions {
-    std::filesystem::path    asset_root_path;
-    const EditorCookContext* context     = nullptr;
-    SceneCookState           scene_state = SceneCookState::Initial;
+    std::filesystem::path                   asset_root_path;
+    const EditorCookContext*                context                        = nullptr;
+    SceneCookState                          scene_state                    = SceneCookState::Initial;
+    bool                                    weld_vertices                  = false;
+    bool                                    preserve_unconsumed_extensions = true;
+    std::vector<CookedExtensionInput>       extensions;
+    std::vector<EditorSceneExtensionCooker> scene_extension_cookers;
 };
 
 // HTGC binary writers, the cooked output consumed by the runtime (see docs/assets/cooked_binary_format.md).
 auto CookEditorMaterial(const EditorMaterial& material, const EditorCookOptions& options = {}) -> core::Buffer;
 auto CookEditorScene(asset::Scene& scene, EditorCookOptions options = {}) -> core::Buffer;
+auto CookEditorMotion(const asset::MotionDefinition& motion, const EditorCookOptions& options = {}) -> core::Buffer;
+auto SliceAnimationClip(const asset::AnimationClip& source, double start, double end, std::string_view name) -> std::shared_ptr<asset::AnimationClip>;
 
 }  // namespace hitagi
 
@@ -73,9 +130,33 @@ namespace hitagi {
 
 using namespace math;
 
+auto SliceAnimationClip(const asset::AnimationClip& source, double start, double end, std::string_view name) -> std::shared_ptr<asset::AnimationClip> {
+    if (!std::isfinite(start) || !std::isfinite(end) || start < 0 || end <= start || end > source.GetDuration())
+        throw std::invalid_argument("Invalid animation clip range");
+    std::vector<asset::AnimationTrack> tracks;
+    for (const auto& track : source.GetTracks()) {
+        const auto            first = asset::SampleAnimationTrack(track, start, {});
+        const auto            last  = asset::SampleAnimationTrack(track, end, {});
+        asset::AnimationTrack sliced{.target = track.target};
+        const auto            copy = [&](const auto& input, auto& output, const auto& a, const auto& b) {
+            if (input.keys.empty()) return;
+            output.interpolation = input.interpolation;
+            output.keys.push_back({0, a});
+            for (const auto& key : input.keys)
+                if (key.time > start && key.time < end) output.keys.push_back({key.time - start, key.value});
+            output.keys.push_back({end - start, b});
+        };
+        copy(track.positions, sliced.positions, first.position, last.position);
+        copy(track.rotations, sliced.rotations, first.rotation, last.rotation);
+        copy(track.scales, sliced.scales, first.scaling, last.scaling);
+        tracks.push_back(std::move(sliced));
+    }
+    return std::make_shared<asset::AnimationClip>(end - start, std::move(tracks), name);
+}
+
 auto CookedPath(const std::filesystem::path& path, const std::filesystem::path& root) -> std::string {
     if (path.empty()) return {};
-    if (root.empty()) return path.generic_string();
+    if (root.empty() || core::IOService::HasMountScheme(path)) return path.generic_string();
 
     std::error_code error;
     const auto      absolute_path = std::filesystem::absolute(path, error).lexically_normal();
@@ -190,9 +271,70 @@ private:
     std::pmr::vector<std::byte> m_Data;
 };
 
+auto BuildExtensionRecords(
+    SectionBuilder&                        meta,
+    StringTableBuilder&                    strings,
+    SectionBuilder&                        blob,
+    asset::CookedAssetType                 asset_type,
+    std::span<const CookedExtensionInput>  inputs,
+    const asset::CookedExtensionStore*     unconsumed,
+    const EditorCookOptions&               options,
+    std::uint64_t                          node_count,
+    std::uint64_t                          mesh_count,
+    std::uint64_t                          material_count,
+    std::uint64_t                          skin_count,
+    std::uint64_t                          clip_count) -> asset::ArrayRef {
+    std::vector<asset::ExtensionRecord> records;
+    const auto append_one = [&](std::string_view type_id, std::uint32_t version, std::uint32_t flags,
+                                asset::ExtensionTargetKind target_kind, std::uint32_t target_index,
+                                std::span<const std::filesystem::path> ext_refs,
+                                std::span<const std::byte> payload) {
+        if (type_id.empty()) {
+            throw std::invalid_argument("HTGC extension type_id cannot be empty.");
+        }
+        if ((flags & ~asset::kCookedExtensionRequired) != 0u) {
+            throw std::invalid_argument(std::format("HTGC extension '{}' has unknown flags.", type_id));
+        }
+        asset::ValidateExtensionTarget(
+            asset_type, target_kind, target_index,
+            node_count, mesh_count, material_count, skin_count, clip_count);
+
+        std::vector<asset::StringRef> ref_strings;
+        ref_strings.reserve(ext_refs.size());
+        for (const auto& path : ext_refs) {
+            const auto normalized = CookedPath(path, options.asset_root_path);
+            if (!normalized.empty()) ref_strings.push_back(strings.Add(normalized));
+        }
+
+        records.push_back({
+            .type_id       = strings.Add(type_id),
+            .version       = version,
+            .flags         = flags,
+            .target_kind   = target_kind,
+            .target_index  = target_index,
+            .external_refs = meta.AppendArray(std::span<const asset::StringRef>{ref_strings}),
+            .payload       = blob.AppendBytes(payload, asset::kCookedBlobAlignment),
+        });
+    };
+
+    if (options.preserve_unconsumed_extensions && unconsumed && !unconsumed->Empty()) {
+        for (const auto& ext : unconsumed->All()) {
+            append_one(ext.type_id, ext.version, ext.flags, ext.target_kind, ext.target_index,
+                       ext.external_refs, ext.payload.Span<const std::byte>());
+        }
+    }
+    for (const auto& ext : inputs) {
+        append_one(ext.type_id, ext.version, ext.flags, ext.target_kind, ext.target_index,
+                   ext.external_refs, ext.payload);
+    }
+
+    return meta.AppendArray(std::span<const asset::ExtensionRecord>{records});
+}
+
 auto AssembleCookedFile(
     asset::CookedAssetType    asset_type,
     std::uint64_t             root_offset,
+    asset::ArrayRef           extensions,
     const SectionBuilder&     meta,
     const StringTableBuilder& strings,
     const SectionBuilder&     blob) -> core::Buffer {
@@ -212,6 +354,7 @@ auto AssembleCookedFile(
         .strings     = {.offset = strings_offset, .size = strings.Data().size()},
         .blob        = {.offset = blob_offset, .size = blob.Data().size()},
         .root_offset = root_offset,
+        .extensions  = extensions,
     };
 
     core::Buffer buffer(blob_offset + blob.Data().size());
@@ -380,29 +523,202 @@ auto BuildMeshRecord(
     StringTableBuilder&                               strings,
     SectionBuilder&                                   blob,
     const asset::Mesh&                                mesh,
-    std::span<const std::shared_ptr<asset::Material>> materials) -> asset::MeshRecord {
+    std::span<const std::shared_ptr<asset::Material>> materials,
+    bool                                              weld_vertices = false) -> asset::MeshRecord {
+    const bool can_weld =
+        weld_vertices && mesh.vertices && mesh.indices && mesh.vertices->Size() > 0 && mesh.indices->Size() > 0 &&
+        std::ranges::all_of(mesh.sub_meshes, [](const asset::Mesh::SubMesh& sm) { return sm.vertex_offset == 0; });
+
     std::pmr::vector<asset::VertexAttributeRecord> attributes;
-    if (mesh.vertices) {
+    auto              index_type   = asset::IndexType::UINT16;
+    std::uint64_t     index_count  = 0;
+    asset::BufferView index_view{};
+    std::uint64_t     vertex_count = mesh.vertices ? mesh.vertices->Size() : 0;
+
+    asset::ArrayRef   blend_shape_names{};
+    asset::BufferView blend_shape_ranges{};
+    asset::BufferView blend_shape_deltas{};
+
+    if (can_weld) {
+        struct RawAttrView {
+            asset::VertexAttribute attr;
+            const std::byte*       base   = nullptr;
+            std::size_t            stride = 0;
+        };
+        std::vector<RawAttrView> raw_attrs;
         magic_enum::enum_for_each<asset::VertexAttribute>([&](auto attr) {
             constexpr asset::VertexAttribute Attr = attr;
             const auto                       data = std::as_const(*mesh.vertices).Span<Attr>();
             if (data.empty()) return;
-            attributes.emplace_back(asset::VertexAttributeRecord{
-                .attribute = strings.Add(magic_enum::enum_name(Attr)),
-                .data      = blob.AppendBytes(std::as_bytes(data), asset::kCookedBlobAlignment),
+            raw_attrs.push_back({
+                .attr   = Attr,
+                .base   = reinterpret_cast<const std::byte*>(data.data()),
+                .stride = sizeof(asset::VertexDataType<Attr>),
             });
         });
-    }
 
-    auto              index_type  = asset::IndexType::UINT16;
-    std::uint64_t     index_count = 0;
-    asset::BufferView index_view{};
-    if (mesh.indices) {
-        index_type  = mesh.indices->Type();
-        index_count = mesh.indices->Size();
-        index_view  = index_type == asset::IndexType::UINT16
-                          ? blob.AppendBytes(std::as_bytes(std::as_const(*mesh.indices).Span<asset::IndexType::UINT16>()), asset::kCookedBlobAlignment)
-                          : blob.AppendBytes(std::as_bytes(std::as_const(*mesh.indices).Span<asset::IndexType::UINT32>()), asset::kCookedBlobAlignment);
+        const bool has_bs = mesh.blend_shapes && mesh.blend_shapes->TargetCount() > 0 &&
+                            mesh.blend_shapes->Ranges().size() == mesh.vertices->Size();
+        const auto bs_ranges = has_bs ? mesh.blend_shapes->Ranges() : std::span<const asset::BlendShapeVertexRange>{};
+        const auto bs_deltas = has_bs ? mesh.blend_shapes->Deltas() : std::span<const asset::BlendShapeDelta>{};
+
+        const std::size_t orig_vcount = mesh.vertices->Size();
+        const std::size_t orig_icount = mesh.indices->Size();
+        std::vector<std::uint32_t> remapped_indices(orig_icount);
+        std::vector<std::uint32_t> old_to_new(orig_vcount, std::numeric_limits<std::uint32_t>::max());
+        std::vector<std::uint32_t> unique_old_verts;
+        unique_old_verts.reserve(orig_vcount / 3 + 1);
+
+        const auto hash_bytes = [](std::uint64_t h, const void* ptr, std::size_t len) noexcept {
+            const auto* p = static_cast<const std::uint8_t*>(ptr);
+            for (std::size_t i = 0; i < len; ++i) {
+                h ^= static_cast<std::uint64_t>(p[i]);
+                h *= 1099511628211ull;
+            }
+            return h;
+        };
+
+        const auto hash_vertex = [&](std::uint32_t v) noexcept {
+            std::uint64_t h = 14695981039346656037ull;
+            for (const auto& a : raw_attrs) {
+                h = hash_bytes(h, a.base + static_cast<std::size_t>(v) * a.stride, a.stride);
+            }
+            if (has_bs) {
+                const auto r = bs_ranges[v];
+                h            = hash_bytes(h, &r.count, sizeof(r.count));
+                if (r.count > 0) {
+                    h = hash_bytes(h, bs_deltas.data() + r.offset, static_cast<std::size_t>(r.count) * sizeof(asset::BlendShapeDelta));
+                }
+            }
+            return h;
+        };
+
+        const auto same_vertex = [&](std::uint32_t a, std::uint32_t b) noexcept {
+            for (const auto& attr : raw_attrs) {
+                if (std::memcmp(attr.base + static_cast<std::size_t>(a) * attr.stride,
+                                attr.base + static_cast<std::size_t>(b) * attr.stride, attr.stride) != 0) {
+                    return false;
+                }
+            }
+            if (has_bs) {
+                const auto ra = bs_ranges[a];
+                const auto rb = bs_ranges[b];
+                if (ra.count != rb.count) return false;
+                if (ra.count > 0 &&
+                    std::memcmp(bs_deltas.data() + ra.offset, bs_deltas.data() + rb.offset,
+                                static_cast<std::size_t>(ra.count) * sizeof(asset::BlendShapeDelta)) != 0) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> buckets;
+        buckets.reserve(orig_vcount / 2 + 1);
+
+        const auto read_index = [&](std::size_t i) -> std::uint32_t {
+            if (mesh.indices->Type() == asset::IndexType::UINT16) {
+                return std::as_const(*mesh.indices).Span<asset::IndexType::UINT16>()[i];
+            }
+            return std::as_const(*mesh.indices).Span<asset::IndexType::UINT32>()[i];
+        };
+
+        for (std::size_t i = 0; i < orig_icount; ++i) {
+            const std::uint32_t old_v = read_index(i);
+            std::uint32_t       new_v = old_to_new[old_v];
+            if (new_v == std::numeric_limits<std::uint32_t>::max()) {
+                const std::uint64_t h      = hash_vertex(old_v);
+                auto&               bucket = buckets[h];
+                for (const std::uint32_t cand_new : bucket) {
+                    if (same_vertex(unique_old_verts[cand_new], old_v)) {
+                        new_v = cand_new;
+                        break;
+                    }
+                }
+                if (new_v == std::numeric_limits<std::uint32_t>::max()) {
+                    new_v = static_cast<std::uint32_t>(unique_old_verts.size());
+                    unique_old_verts.push_back(old_v);
+                    bucket.push_back(new_v);
+                }
+                old_to_new[old_v] = new_v;
+            }
+            remapped_indices[i] = new_v;
+        }
+
+        vertex_count = unique_old_verts.size();
+        for (const auto& a : raw_attrs) {
+            std::vector<std::byte> packed(vertex_count * a.stride);
+            for (std::size_t nv = 0; nv < vertex_count; ++nv) {
+                std::memcpy(packed.data() + nv * a.stride,
+                            a.base + static_cast<std::size_t>(unique_old_verts[nv]) * a.stride, a.stride);
+            }
+            attributes.emplace_back(asset::VertexAttributeRecord{
+                .attribute = strings.Add(magic_enum::enum_name(a.attr)),
+                .data      = blob.AppendBytes(packed, asset::kCookedBlobAlignment),
+            });
+        }
+
+        index_count = remapped_indices.size();
+        if (vertex_count <= std::numeric_limits<std::uint16_t>::max()) {
+            index_type = asset::IndexType::UINT16;
+            std::vector<std::uint16_t> idx16(remapped_indices.size());
+            for (std::size_t i = 0; i < remapped_indices.size(); ++i) idx16[i] = static_cast<std::uint16_t>(remapped_indices[i]);
+            index_view = blob.AppendBytes(std::as_bytes(std::span<const std::uint16_t>{idx16}), asset::kCookedBlobAlignment);
+        } else {
+            index_type = asset::IndexType::UINT32;
+            index_view = blob.AppendBytes(std::as_bytes(std::span<const std::uint32_t>{remapped_indices}), asset::kCookedBlobAlignment);
+        }
+
+        if (has_bs) {
+            std::pmr::vector<asset::StringRef> names;
+            names.reserve(mesh.blend_shapes->TargetCount());
+            for (const auto& target_name : mesh.blend_shapes->TargetNames())
+                names.push_back(strings.Add(target_name));
+            blend_shape_names = meta.AppendArray(std::span<const asset::StringRef>{names});
+
+            std::vector<asset::BlendShapeVertexRange> new_ranges(vertex_count);
+            std::vector<asset::BlendShapeDelta>       new_deltas;
+            new_deltas.reserve(bs_deltas.size() / 3 + 1);
+            for (std::size_t nv = 0; nv < vertex_count; ++nv) {
+                const auto r   = bs_ranges[unique_old_verts[nv]];
+                new_ranges[nv] = {.offset = static_cast<std::uint32_t>(new_deltas.size()), .count = r.count};
+                if (r.count > 0) {
+                    new_deltas.insert(new_deltas.end(), bs_deltas.begin() + r.offset, bs_deltas.begin() + r.offset + r.count);
+                }
+            }
+            blend_shape_ranges = blob.AppendBytes(std::as_bytes(std::span<const asset::BlendShapeVertexRange>{new_ranges}), asset::kCookedBlobAlignment);
+            blend_shape_deltas = blob.AppendBytes(std::as_bytes(std::span<const asset::BlendShapeDelta>{new_deltas}), asset::kCookedBlobAlignment);
+        }
+    } else {
+        if (mesh.vertices) {
+            magic_enum::enum_for_each<asset::VertexAttribute>([&](auto attr) {
+                constexpr asset::VertexAttribute Attr = attr;
+                const auto                       data = std::as_const(*mesh.vertices).Span<Attr>();
+                if (data.empty()) return;
+                attributes.emplace_back(asset::VertexAttributeRecord{
+                    .attribute = strings.Add(magic_enum::enum_name(Attr)),
+                    .data      = blob.AppendBytes(std::as_bytes(data), asset::kCookedBlobAlignment),
+                });
+            });
+        }
+
+        if (mesh.indices) {
+            index_type  = mesh.indices->Type();
+            index_count = mesh.indices->Size();
+            index_view  = index_type == asset::IndexType::UINT16
+                              ? blob.AppendBytes(std::as_bytes(std::as_const(*mesh.indices).Span<asset::IndexType::UINT16>()), asset::kCookedBlobAlignment)
+                              : blob.AppendBytes(std::as_bytes(std::as_const(*mesh.indices).Span<asset::IndexType::UINT32>()), asset::kCookedBlobAlignment);
+        }
+
+        if (mesh.blend_shapes && mesh.blend_shapes->TargetCount() > 0) {
+            std::pmr::vector<asset::StringRef> names;
+            names.reserve(mesh.blend_shapes->TargetCount());
+            for (const auto& target_name : mesh.blend_shapes->TargetNames())
+                names.push_back(strings.Add(target_name));
+            blend_shape_names  = meta.AppendArray(std::span<const asset::StringRef>{names});
+            blend_shape_ranges = blob.AppendBytes(std::as_bytes(mesh.blend_shapes->Ranges()), asset::kCookedBlobAlignment);
+            blend_shape_deltas = blob.AppendBytes(std::as_bytes(mesh.blend_shapes->Deltas()), asset::kCookedBlobAlignment);
+        }
     }
 
     const auto sub_meshes = mesh.sub_meshes |
@@ -420,13 +736,16 @@ auto BuildMeshRecord(
                             std::ranges::to<std::pmr::vector<asset::SubMeshRecord>>();
 
     return {
-        .name         = strings.Add(mesh.GetName()),
-        .vertex_count = mesh.vertices ? mesh.vertices->Size() : 0,
-        .attributes   = meta.AppendArray(std::span<const asset::VertexAttributeRecord>{attributes}),
-        .index_type   = strings.Add(magic_enum::enum_name(index_type)),
-        .index_count  = index_count,
-        .indices      = index_view,
-        .sub_meshes   = meta.AppendArray(std::span<const asset::SubMeshRecord>{sub_meshes}),
+        .name               = strings.Add(mesh.GetName()),
+        .vertex_count       = vertex_count,
+        .attributes         = meta.AppendArray(std::span<const asset::VertexAttributeRecord>{attributes}),
+        .index_type         = strings.Add(magic_enum::enum_name(index_type)),
+        .index_count        = index_count,
+        .indices            = index_view,
+        .sub_meshes         = meta.AppendArray(std::span<const asset::SubMeshRecord>{sub_meshes}),
+        .blend_shape_names  = blend_shape_names,
+        .blend_shape_ranges = blend_shape_ranges,
+        .blend_shape_deltas = blend_shape_deltas,
     };
 }
 
@@ -463,7 +782,11 @@ auto CookEditorMaterial(const EditorMaterial& material, const EditorCookOptions&
 
     const auto record      = BuildMaterialRecord(meta, strings, *material.material, options);
     const auto root_offset = meta.Append(record);
-    return AssembleCookedFile(asset::CookedAssetType::Material, root_offset, meta, strings, blob);
+    const auto extensions  = BuildExtensionRecords(
+        meta, strings, blob, asset::CookedAssetType::Material,
+        options.extensions, &material.material->GetCookedExtensions(), options,
+        0, 0, 0, 0, 0);
+    return AssembleCookedFile(asset::CookedAssetType::Material, root_offset, extensions, meta, strings, blob);
 }
 
 // A channel is omitted when empty, or reduced to one key when all values are
@@ -502,6 +825,51 @@ auto BuildCurveRecord(SectionBuilder& blob, std::map<std::vector<double>, asset:
     return record;
 }
 
+auto BuildClipRecord(SectionBuilder& meta, StringTableBuilder& strings, SectionBuilder& blob,
+                     std::map<std::vector<double>, asset::BufferView>& time_arrays,
+                     const asset::AnimationClip&                       clip) -> asset::AnimationClipRecord {
+    std::vector<asset::AnimationTrackRecord> tracks;
+    for (const auto& track : clip.GetTracks()) {
+        std::vector<asset::CurveRecord> curves;
+        if (!track.positions.keys.empty()) curves.emplace_back(BuildCurveRecord(blob, time_arrays, track.positions, asset::CurveProperty::Translation));
+        if (!track.rotations.keys.empty()) curves.emplace_back(BuildCurveRecord(blob, time_arrays, track.rotations, asset::CurveProperty::Rotation));
+        if (!track.scales.keys.empty()) curves.emplace_back(BuildCurveRecord(blob, time_arrays, track.scales, asset::CurveProperty::Scale));
+        tracks.push_back({.target = track.target, .curves = meta.AppendArray(std::span<const asset::CurveRecord>(curves))});
+    }
+    return {.name = strings.Add(clip.GetName()), .duration = clip.GetDuration(), .tracks = meta.AppendArray(std::span<const asset::AnimationTrackRecord>(tracks))};
+}
+
+auto CookEditorMotion(const asset::MotionDefinition& motion, const EditorCookOptions& options) -> core::Buffer {
+    SectionBuilder                                                  meta, blob;
+    StringTableBuilder                                              strings;
+    std::map<std::vector<double>, asset::BufferView>                time_arrays;
+    std::pmr::unordered_map<const asset::AnimationClip*, std::uint32_t> clip_indices;
+    std::pmr::vector<asset::AnimationClipRecord>                    clips;
+    std::pmr::vector<asset::MotionStateRecord>                      states;
+    for (const auto& state : motion.States()) {
+        if (state.root_target == asset::kCookedInvalidIndex)
+            throw std::invalid_argument("Motion root target uses HTGC's reserved sentinel");
+        auto [it, inserted] = clip_indices.emplace(state.clip.get(), static_cast<std::uint32_t>(clips.size()));
+        if (inserted) {
+            if (clips.size() >= asset::kCookedInvalidIndex)
+                throw std::runtime_error("Motion clip count exceeds HTGC index capacity");
+            clips.push_back(BuildClipRecord(meta, strings, blob, time_arrays, *state.clip));
+        }
+        std::pmr::vector<asset::MotionEventRecord> events;
+        for (const auto& e : state.events) events.push_back({.name = strings.Add(e.name), .time = e.time, .duration = e.duration});
+        states.push_back({.name = strings.Add(state.name), .next = strings.Add(state.next), .clip = it->second, .root_target = state.root_target.value_or(asset::kCookedInvalidIndex), .blend = state.blend, .looping = state.looping, .events = meta.AppendArray(std::span<const asset::MotionEventRecord>(events))});
+    }
+    std::pmr::vector<asset::MotionTransitionRecord> edges;
+    for (const auto& e : motion.Transitions()) edges.push_back({.from = strings.Add(e.from), .to = strings.Add(e.to), .blend = e.blend});
+    const asset::MotionRecord root{.name = strings.Add(motion.GetName()), .initial = strings.Add(motion.Initial()), .clips = meta.AppendArray(std::span<const asset::AnimationClipRecord>(clips)), .states = meta.AppendArray(std::span<const asset::MotionStateRecord>(states)), .transitions = meta.AppendArray(std::span<const asset::MotionTransitionRecord>(edges))};
+    const auto                root_offset = meta.Append(root);
+    const auto                extensions  = BuildExtensionRecords(
+        meta, strings, blob, asset::CookedAssetType::Motion,
+        options.extensions, &motion.GetCookedExtensions(), options,
+        0, 0, 0, 0, clips.size());
+    return AssembleCookedFile(asset::CookedAssetType::Motion, root_offset, extensions, meta, strings, blob);
+}
+
 auto CookEditorScene(asset::Scene& scene, EditorCookOptions options) -> core::Buffer {
     // Enumerate storage rather than cached child lists: newly authored entities
     // and direct parent edits must cook without an animation/transform update.
@@ -518,10 +886,8 @@ auto CookEditorScene(asset::Scene& scene, EditorCookOptions options) -> core::Bu
     StringTableBuilder             strings;
     std::vector<asset::NodeRecord> nodes;
     for (auto entity : entities) {
-        if (entity.Has<asset::AnimationPose>() || entity.Has<asset::RigInstance>())
+        if (entity.Has<asset::AnimationPose>() || entity.Has<asset::RigInstance>() || entity.Has<asset::MotionPlayer>())
             throw std::runtime_error("HTGC does not yet serialize pose producers or animation rigs; keep the runtime binding in the host");
-        if (entity.Has<physics::CharacterPhysics>())
-            throw std::runtime_error("HTGC does not yet serialize runtime physics rigs; use USD import");
         if (!entity.Has<asset::Transform>() || !entity.Has<asset::RelationShip>())
             throw std::runtime_error("Cooked scene nodes require Transform and RelationShip");
         const auto& t = entity.Get<asset::Transform>();
@@ -572,9 +938,9 @@ auto CookEditorScene(asset::Scene& scene, EditorCookOptions options) -> core::Bu
     for (auto entity : entities) {
         const auto node = node_index(entity);
         if (entity.Has<asset::MeshComponent>()) {
-            const auto mesh = entity.Get<asset::MeshComponent>().mesh;
-            const auto mesh_index = intern(assets.meshes, mesh);
-            const auto& overrides = entity.Get<asset::MeshComponent>().material_overrides;
+            const auto  mesh       = entity.Get<asset::MeshComponent>().mesh;
+            const auto  mesh_index = intern(assets.meshes, mesh);
+            const auto& overrides  = entity.Get<asset::MeshComponent>().material_overrides;
             if (overrides.size() > mesh->sub_meshes.size()) throw std::runtime_error("Too many material overrides");
             std::vector<std::uint32_t> material_indices;
             for (const auto& material : overrides)
@@ -627,12 +993,13 @@ auto CookEditorScene(asset::Scene& scene, EditorCookOptions options) -> core::Bu
     std::vector<asset::MaterialRecord> materials;
     for (const auto& material : assets.materials) materials.emplace_back(BuildMaterialRecord(meta, strings, *material, options));
     std::vector<asset::MeshRecord> meshes;
-    for (const auto& mesh : assets.meshes) meshes.emplace_back(BuildMeshRecord(meta, strings, blob, *mesh, assets.materials));
+    for (const auto& mesh : assets.meshes) meshes.emplace_back(BuildMeshRecord(meta, strings, blob, *mesh, assets.materials, options.weld_vertices));
     std::vector<asset::SkinRecord> skins;
     for (const auto& skin : skin_assets) {
         std::vector<asset::AffineMatrixRecord> matrices;
         for (const auto& matrix : skin->GetInverseBindMatrices()) {
-            if (matrix[3] != math::vec4f(0, 0, 0, 1)) throw std::runtime_error("Cannot encode a non-affine skin matrix");
+            // Skin already validates affine transforms with inversion-roundoff tolerance.
+            // The compact record canonicalizes the implicit last row to (0,0,0,1).
             asset::AffineMatrixRecord packed;
             for (unsigned row = 0; row < 3; ++row)
                 for (unsigned column = 0; column < 4; ++column)
@@ -643,17 +1010,7 @@ auto CookEditorScene(asset::Scene& scene, EditorCookOptions options) -> core::Bu
     }
     std::map<std::vector<double>, asset::BufferView> time_arrays;
     std::vector<asset::AnimationClipRecord>          clips;
-    for (const auto& clip : clip_assets) {
-        std::vector<asset::AnimationTrackRecord> tracks;
-        for (const auto& track : clip->GetTracks()) {
-            std::vector<asset::CurveRecord> curves;
-            if (!track.positions.keys.empty()) curves.emplace_back(BuildCurveRecord(blob, time_arrays, track.positions, asset::CurveProperty::Translation));
-            if (!track.rotations.keys.empty()) curves.emplace_back(BuildCurveRecord(blob, time_arrays, track.rotations, asset::CurveProperty::Rotation));
-            if (!track.scales.keys.empty()) curves.emplace_back(BuildCurveRecord(blob, time_arrays, track.scales, asset::CurveProperty::Scale));
-            tracks.push_back({.target = track.target, .curves = meta.AppendArray(std::span<const asset::CurveRecord>(curves))});
-        }
-        clips.push_back({.name = strings.Add(clip->GetName()), .duration = clip->GetDuration(), .tracks = meta.AppendArray(std::span<const asset::AnimationTrackRecord>(tracks))});
-    }
+    for (const auto& clip : clip_assets) clips.push_back(BuildClipRecord(meta, strings, blob, time_arrays, *clip));
     const asset::SceneRecord root{
         .name           = strings.Add(scene.GetName()),
         .materials      = meta.AppendArray(std::span<const asset::MaterialRecord>(materials)),
@@ -668,7 +1025,25 @@ auto CookEditorScene(asset::Scene& scene, EditorCookOptions options) -> core::Bu
         .targets        = meta.AppendArray(std::span<const asset::AnimationTargetRecord>(targets)),
         .skinned_meshes = meta.AppendArray(std::span<const asset::SkinnedMeshRecord>(skinned_meshes)),
     };
-    return AssembleCookedFile(asset::CookedAssetType::Scene, meta.Append(root), meta, strings, blob);
+    std::vector<CookedExtensionInput> all_extensions = options.extensions;
+    if (!options.scene_extension_cookers.empty()) {
+        const CookedSceneIndexMap index_map{
+            .nodes     = node_indices,
+            .meshes    = assets.meshes,
+            .materials = assets.materials,
+            .skins     = skin_assets,
+            .clips     = clip_assets,
+        };
+        for (const auto& cooker : options.scene_extension_cookers) {
+            if (cooker) cooker(scene, index_map, all_extensions);
+        }
+    }
+    const auto root_offset = meta.Append(root);
+    const auto extensions  = BuildExtensionRecords(
+        meta, strings, blob, asset::CookedAssetType::Scene,
+        all_extensions, &scene.GetCookedExtensions(), options,
+        nodes.size(), meshes.size(), materials.size(), skins.size(), clips.size());
+    return AssembleCookedFile(asset::CookedAssetType::Scene, root_offset, extensions, meta, strings, blob);
 }
 
 }  // namespace hitagi

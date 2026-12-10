@@ -7,6 +7,7 @@ import interop.win32;
 import interop.sdl;
 #endif
 import std;
+import hid;
 import platform;
 import test_utils;
 
@@ -27,6 +28,22 @@ TEST_F(PlatformHostTest, Create) {
     EXPECT_NE(app, nullptr);
 }
 
+TEST_F(PlatformHostTest, HiddenWindowDoesNotCaptureRelativeMouseAndModeChangesDiscardMotion) {
+    EXPECT_FALSE(app->HasInputFocus());
+    app->GetInputState().AddRelativeMouseDelta({10.f, 20.f});
+    app->SetRelativeMouseMode(true);
+    EXPECT_FALSE(app->IsRelativeMouseMode());
+    const auto enabled_delta = app->GetInputState().GetRelativeMouseDelta();
+    EXPECT_FLOAT_EQ(enabled_delta.x, 0.f);
+    EXPECT_FLOAT_EQ(enabled_delta.y, 0.f);
+    app->GetInputState().AddRelativeMouseDelta({30.f, 40.f});
+    app->SetRelativeMouseMode(false);
+    EXPECT_FALSE(app->IsRelativeMouseMode());
+    const auto disabled_delta = app->GetInputState().GetRelativeMouseDelta();
+    EXPECT_FLOAT_EQ(disabled_delta.x, 0.f);
+    EXPECT_FLOAT_EQ(disabled_delta.y, 0.f);
+}
+
 TEST_F(PlatformHostTest, ResizeWindow) {
     app->ResizeWindow(800, 600);
     auto rect = app->GetWindowRect();
@@ -35,6 +52,70 @@ TEST_F(PlatformHostTest, ResizeWindow) {
 }
 
 #ifdef _WIN32
+TEST_F(PlatformHostTest, ImeAssociationFollowsTextSession) {
+    const auto window  = static_cast<HWND>(app->GetWindow().ptr);
+    const auto context = [&] {
+        const auto value = ImmGetContext(window);
+        if (value) ImmReleaseContext(window, value);
+        return value;
+    };
+    EXPECT_EQ(context(), nullptr);
+    app->SetTextInputSession(0);
+    EXPECT_EQ(context(), nullptr);
+
+    app->SetTextInputSession(11);
+    const auto original = context();
+    ASSERT_NE(original, nullptr);
+    app->SetTextInputSession(12);
+    EXPECT_EQ(context(), original);
+    app->SetTextInputSession(0);
+    EXPECT_EQ(context(), nullptr);
+    app->SetTextInputSession(13);
+    EXPECT_EQ(context(), original);
+
+    SendMessageW(window, WM_CHAR, L'中', 1);
+    const auto events = app->GetInputState().DrainTextInput();
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events.front().kind, hid::TextInputEvent::Kind::Commit);
+    EXPECT_EQ(events.front().session, 13u);
+    EXPECT_EQ(events.front().text, u"中");
+    app->SetTextInputSession(0);
+}
+
+TEST_F(PlatformHostTest, ImeIsDetachedOnBlurAndGameplayKeysResume) {
+    const auto window = static_cast<HWND>(app->GetWindow().ptr);
+    app->SetTextInputSession(21);
+    SendMessageW(window, WM_IME_STARTCOMPOSITION, 0, 0);
+    SendMessageW(window, WM_KILLFOCUS, 0, 0);
+    EXPECT_EQ(app->GetInputState().GetTextInputSession(), 0u);
+    const auto context = ImmGetContext(window);
+    if (context) ImmReleaseContext(window, context);
+    EXPECT_EQ(context, nullptr);
+
+    for (const auto key : {hid::VirtualKeyCode::KEY_R, hid::VirtualKeyCode::KEY_J}) {
+        SendMessageW(window, WM_KEYDOWN, static_cast<WPARAM>(key), 1);
+        EXPECT_TRUE(app->GetInputState().GetBoolNew(key));
+        SendMessageW(window, WM_KEYUP, static_cast<WPARAM>(key), 1);
+        EXPECT_FALSE(app->GetInputState().GetBool(key));
+    }
+}
+
+TEST_F(PlatformHostTest, ImeAssociationIsLocalToEachWindow) {
+    auto       other  = platform::PlatformHost::Create({.title = "Other text session", .headless = true});
+    const auto first  = static_cast<HWND>(app->GetWindow().ptr);
+    const auto second = static_cast<HWND>(other->GetWindow().ptr);
+    app->SetTextInputSession(31);
+    other->SetTextInputSession(32);
+    other->SetTextInputSession(0);
+    const auto first_context  = ImmGetContext(first);
+    const auto second_context = ImmGetContext(second);
+    if (first_context) ImmReleaseContext(first, first_context);
+    if (second_context) ImmReleaseContext(second, second_context);
+    EXPECT_NE(first_context, nullptr);
+    EXPECT_EQ(second_context, nullptr);
+    app->SetTextInputSession(0);
+}
+
 TEST_F(PlatformHostTest, BackgroundErasePreservesRenderedPixels) {
     const auto window    = static_cast<HWND>(app->GetWindow().ptr);
     const auto window_dc = GetDC(window);

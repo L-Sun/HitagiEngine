@@ -54,6 +54,8 @@ public:
 
 private:
     friend class RigWorld;
+    struct SingleThreadedTag {};
+    PhysicsWorld(SingleThreadedTag, const PhysicsWorldDesc& desc);
     struct Impl;
     std::unique_ptr<Impl> m_Impl;
 };
@@ -219,6 +221,13 @@ public:
         return JobHandle(new Job(inName, inColor, this, inJobFunction, inNumDependencies));
     }
 
+    // Required pure virtual starting in JoltPhysics v5.7.0; omit override/final to keep compatibility with older Jolt versions.
+    void CreateJobs(const char* inName, JPH::ColorArg inColor, const JobFunction& inJobFunction, JobHandle* outJobs, JPH::uint32 inNumJobs, JPH::uint32 inNumDependencies = 0) {
+        for (JPH::uint32 index = 0; index < inNumJobs; ++index) {
+            outJobs[index] = CreateJob(inName, inColor, inJobFunction, inNumDependencies);
+        }
+    }
+
 protected:
     void QueueJob(Job* inJob) final {
         QueueJobs(&inJob, 1);
@@ -347,10 +356,18 @@ auto CreateShape(const ShapeDesc& desc) -> JPH::RefConst<JPH::Shape> {
 struct PhysicsWorld::Impl {
     // Jolt's simulation barrier can finish before the executor releases its Job
     // reference. Drain those releases before destroying the world or adapter.
-    ~Impl() { job_system.WaitForJobs(); }
-    Impl(core::JobSystem& core_job_system, const PhysicsWorldDesc& desc)
-        : temp_allocator(desc.temp_allocator_size),
-          job_system(core_job_system, interop::max_physics_barriers) {
+    ~Impl() {
+        if (adapter_job_system) adapter_job_system->WaitForJobs();
+    }
+    Impl(core::JobSystem* core_job_system, const PhysicsWorldDesc& desc)
+        : temp_allocator(desc.temp_allocator_size) {
+        if (core_job_system) {
+            adapter_job_system = std::make_unique<CoreJobSystemAdapter>(*core_job_system, interop::max_physics_barriers);
+            job_system         = adapter_job_system.get();
+        } else {
+            single_job_system = std::make_unique<JPH::JobSystemSingleThreaded>(1024);
+            job_system        = single_job_system.get();
+        }
         physics_system.Init(
             desc.max_bodies,
             desc.num_body_mutexes,
@@ -362,18 +379,30 @@ struct PhysicsWorld::Impl {
         physics_system.SetGravity(ToJolt(desc.gravity));
     }
 
-    BroadPhaseLayerInterface      broad_phase_layer_interface;
-    ObjectVsBroadPhaseLayerFilter object_vs_broad_phase_layer_filter;
-    ObjectLayerPairFilter         object_layer_pair_filter;
-    JPH::TempAllocatorImpl        temp_allocator;
-    CoreJobSystemAdapter          job_system;
-    JPH::PhysicsSystem            physics_system;
+    BroadPhaseLayerInterface                    broad_phase_layer_interface;
+    ObjectVsBroadPhaseLayerFilter               object_vs_broad_phase_layer_filter;
+    ObjectLayerPairFilter                       object_layer_pair_filter;
+    JPH::TempAllocatorImpl                      temp_allocator;
+    std::unique_ptr<CoreJobSystemAdapter>       adapter_job_system;
+    std::unique_ptr<JPH::JobSystemSingleThreaded> single_job_system;
+    JPH::JobSystem*                             job_system = nullptr;
+    JPH::PhysicsSystem                          physics_system;
 };
 
 PhysicsWorld::PhysicsWorld(core::JobSystem& job_system, const PhysicsWorldDesc& desc) {
     AcquireJoltRuntime();
     try {
-        m_Impl = std::make_unique<Impl>(job_system, desc);
+        m_Impl = std::make_unique<Impl>(&job_system, desc);
+    } catch (...) {
+        ReleaseJoltRuntime();
+        throw;
+    }
+}
+
+PhysicsWorld::PhysicsWorld(SingleThreadedTag, const PhysicsWorldDesc& desc) {
+    AcquireJoltRuntime();
+    try {
+        m_Impl = std::make_unique<Impl>(nullptr, desc);
     } catch (...) {
         ReleaseJoltRuntime();
         throw;
@@ -392,7 +421,7 @@ auto PhysicsWorld::Step(float delta_time, int collision_steps) -> PhysicsUpdateE
         delta_time,
         std::max(collision_steps, 1),
         &m_Impl->temp_allocator,
-        &m_Impl->job_system);
+        m_Impl->job_system);
     return static_cast<PhysicsUpdateError>(static_cast<std::uint32_t>(error));
 }
 
@@ -493,13 +522,15 @@ auto PhysicsWorld::GetGravity() const -> math::vec3f {
 }
 
 struct RigWorld::Impl {
-    // Reuse the engine's Jolt lifetime, broadphase and task adapter.
-    core::JobSystem                              jobs{1};
+    // Single-threaded Jolt job system avoids barrier spin-waits and thread
+    // dispatch overhead for a single character's hair/cloth rig.
     PhysicsWorld                                 world;
     std::vector<RigBody>                         descriptions;
     std::vector<JPH::Body*>                      bodies;
     std::vector<JPH::Ref<JPH::SixDOFConstraint>> joints;
     JPH::Ref<JPH::GroupFilterTable>              filter;
+    float                                        cached_damping_dt = -1.0f;
+    std::vector<std::pair<float, float>>         cached_damping;
     struct Contacts final : JPH::ContactListener {
         struct Witness {
             unsigned  a, b;
@@ -511,20 +542,22 @@ struct RigWorld::Impl {
                                      const JPH::ContactManifold& m, JPH::ContactSettings& settings) {
             settings.mCombinedFriction    = std::clamp(a.GetFriction() * b.GetFriction(), 0.0f, 10.0f);
             settings.mCombinedRestitution = a.GetRestitution() * b.GetRestitution();
+#if !defined(__ANDROID__)
             const std::scoped_lock lock(mutex);
             for (unsigned i = 0; i < m.mRelativeContactPointsOn1.size(); ++i)
                 witnesses.emplace_back(unsigned(a.GetUserData()), unsigned(b.GetUserData()),
                                        JPH::Vec3(a.GetInverseCenterOfMassTransform() * m.GetWorldSpaceContactPointOn1(i)),
                                        JPH::Vec3(b.GetInverseCenterOfMassTransform() * m.GetWorldSpaceContactPointOn2(i)),
                                        m.mWorldSpaceNormal);
+#endif
         }
         void OnContactAdded(const JPH::Body& a, const JPH::Body& b,
                             const JPH::ContactManifold& m, JPH::ContactSettings& s) override { Capture(a, b, m, s); }
         void OnContactPersisted(const JPH::Body& a, const JPH::Body& b,
                                 const JPH::ContactManifold& m, JPH::ContactSettings& s) override { Capture(a, b, m, s); }
     } contacts;
-    explicit Impl(math::vec3f gravity) : world(jobs, PhysicsWorldDesc{
-                                                         .name = "Character Jolt", .gravity = gravity, .max_body_pairs = 4096, .max_contact_constraints = 4096}) {}
+    explicit Impl(math::vec3f gravity) : world(PhysicsWorld::SingleThreadedTag{}, PhysicsWorldDesc{
+                                                                                      .name = "Character Jolt", .gravity = gravity, .max_body_pairs = 4096, .max_contact_constraints = 4096}) {}
     ~Impl() {
         auto& system = world.m_Impl->physics_system;
         system.SetContactListener(nullptr);
@@ -544,6 +577,7 @@ RigWorld::RigWorld(std::span<const RigBody> bodies, std::span<const RigJoint> jo
     auto& system               = d.world.m_Impl->physics_system;
     auto  settings             = system.GetPhysicsSettings();
     settings.mNumVelocitySteps = 20;
+    settings.mNumPositionSteps = 2;
     system.SetPhysicsSettings(settings);
     system.SetContactListener(&d.contacts);
     d.descriptions.assign(bodies.begin(), bodies.end());
@@ -617,7 +651,9 @@ RigWorld::RigWorld(std::span<const RigBody> bodies, std::span<const RigJoint> jo
             auto& spring      = c.mMotorSettings[axis].mSpringSettings;
             spring.mMode      = JPH::ESpringMode::StiffnessAndDamping;
             spring.mStiffness = axis < 3 ? desc.linear_spring[axis] : desc.angular_spring[axis - 3];
-            spring.mDamping   = 0;  // PMX has no SI joint viscous damping parameter.
+            // PMX has no joint viscous damping field; add light critical-ratio damping so stiff
+            // closed skirt/cloth spring rings dissipate contact energy instead of resonating.
+            spring.mDamping   = 0.45f * std::sqrt(std::max(0.0f, spring.mStiffness));
         }
         JPH::Ref<JPH::SixDOFConstraint> joint = static_cast<JPH::SixDOFConstraint*>(
             c.Create(*d.bodies[desc.a], *d.bodies[desc.b]));
@@ -649,15 +685,26 @@ void RigWorld::Step(std::span<const math::mat4f> anchors, float seconds) {
     if (anchors.size() != d.bodies.size() || !std::isfinite(seconds) || seconds <= 0)
         throw std::invalid_argument("Invalid rigid rig step");
     auto& bi = d.world.m_Impl->physics_system.GetBodyInterface();
+    if (d.cached_damping_dt != seconds || d.cached_damping.size() != d.bodies.size()) {
+        d.cached_damping_dt = seconds;
+        d.cached_damping.resize(d.bodies.size());
+        auto coefficient = [seconds](float v) { return (1.0f - std::pow(1.0f - std::clamp(v, 0.0f, 1.0f), seconds)) / seconds; };
+        for (unsigned i = 0; i < d.bodies.size(); ++i) {
+            if (d.descriptions[i].mode != 0 && d.bodies[i]->IsDynamic()) {
+                d.cached_damping[i] = {coefficient(d.descriptions[i].linear_damping),
+                                       coefficient(d.descriptions[i].angular_damping)};
+            }
+        }
+    }
     for (unsigned i = 0; i < anchors.size(); ++i) {
         auto* body = d.bodies[i];
         if (d.descriptions[i].mode == 0) {
             const auto [p, q, s] = math::decompose(anchors[i]);
             bi.MoveKinematic(body->GetID(), ToJoltPosition(p), ToJolt(q), seconds);
         } else if (body->IsDynamic()) {
-            auto coefficient = [seconds](float v) { return (1.0f - std::pow(1.0f - std::clamp(v, 0.0f, 1.0f), seconds)) / seconds; };
-            body->GetMotionProperties()->SetLinearDamping(coefficient(d.descriptions[i].linear_damping));
-            body->GetMotionProperties()->SetAngularDamping(coefficient(d.descriptions[i].angular_damping));
+            const auto [lin_d, ang_d] = d.cached_damping[i];
+            body->GetMotionProperties()->SetLinearDamping(lin_d);
+            body->GetMotionProperties()->SetAngularDamping(ang_d);
         }
     }
     d.contacts.witnesses.clear();
@@ -669,8 +716,10 @@ auto RigWorld::Pose(unsigned index) const -> math::mat4f {
     return math::translate(FromJoltPosition(body->GetPosition())) * math::rotate(FromJolt(body->GetRotation()));
 }
 void RigWorld::SetPosition(unsigned index, math::vec3f position) {
-    m_Impl->world.m_Impl->physics_system.GetBodyInterface().SetPosition(
-        m_Impl->bodies.at(index)->GetID(), ToJoltPosition(position), JPH::EActivation::Activate);
+    auto&      bi = m_Impl->world.m_Impl->physics_system.GetBodyInterface();
+    const auto id = m_Impl->bodies.at(index)->GetID();
+    bi.SetPosition(id, ToJoltPosition(position), JPH::EActivation::Activate);
+    bi.SetLinearVelocity(id, JPH::Vec3::sZero());
 }
 auto RigWorld::DeepestContact() const -> RigContact {
     RigContact result;

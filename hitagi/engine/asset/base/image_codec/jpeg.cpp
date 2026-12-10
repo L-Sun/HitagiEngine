@@ -2,6 +2,8 @@ module asset.base;
 import interop.jpeg;
 import interop.spdlog;
 import std;
+import core;
+import gfx;
 import :image_codec;
 
 namespace hitagi::asset {

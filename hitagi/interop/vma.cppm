@@ -11,6 +11,7 @@ export {
     using ::VmaAllocator;
     using ::VmaAllocatorCreateInfo;
     using ::VmaTotalStatistics;
+    using ::VmaVulkanFunctions;
     using enum ::VmaAllocationCreateFlagBits;
     using enum ::VmaAllocatorCreateFlagBits;
     using enum ::VmaMemoryUsage;

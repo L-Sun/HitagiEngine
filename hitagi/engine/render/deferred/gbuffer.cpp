@@ -1,3 +1,5 @@
+module;
+#include <cstddef>
 export module render:deferred_gbuffer;
 import interop.magic_enum;
 
@@ -9,6 +11,7 @@ import gfx;
 import asset;
 
 import :deferred_types;
+import :scene;
 
 export namespace hitagi::render::deferred::passes {
 
@@ -80,6 +83,7 @@ public:
 
 class GBuffer {
 public:
+    static void ValidateShaderLayout(const gfx::ShaderProgram& program);
     GBuffer(gfx::Device& device, gfx::BindlessUtils& bindings, const gfx::ShaderCompiler& compiler, ShaderSource shader);
 
     struct Desc {
@@ -141,6 +145,7 @@ private:
     gfx::BindlessUtils&                  m_Bindings;
     const gfx::ShaderCompiler&           m_ShaderCompiler;
     ShaderSource                         m_Shader;
+    gfx::ShaderStructLayout              m_MaterialLayout;
     std::shared_ptr<gfx::Shader>         m_VS;
     std::shared_ptr<gfx::Shader>         m_AlbedoPS;
     std::shared_ptr<gfx::Shader>         m_NormalPS;
@@ -306,8 +311,47 @@ auto passes::ObjectMaterialIdPass::CreateTarget(rg::RenderGraph& graph, const De
     });
 }
 
+void passes::GBuffer::ValidateShaderLayout(const gfx::ShaderProgram& program) {
+    {
+        const std::array fields{
+            gfx::MakeShaderField<decltype(ViewConstant::camera_pos)>("camera_pos", offsetof(ViewConstant, camera_pos)),
+            gfx::MakeShaderField<decltype(ViewConstant::view)>("view", offsetof(ViewConstant, view)),
+            gfx::MakeShaderField<decltype(ViewConstant::projection)>("projection", offsetof(ViewConstant, projection)),
+            gfx::MakeShaderField<decltype(ViewConstant::proj_view)>("proj_view", offsetof(ViewConstant, proj_view)),
+            gfx::MakeShaderField<decltype(ViewConstant::inv_view)>("inv_view", offsetof(ViewConstant, inv_view)),
+            gfx::MakeShaderField<decltype(ViewConstant::inv_projection)>("inv_projection", offsetof(ViewConstant, inv_projection)),
+            gfx::MakeShaderField<decltype(ViewConstant::inv_proj_view)>("inv_proj_view", offsetof(ViewConstant, inv_proj_view)),
+        };
+        program.ReflectStorageStruct("FrameConstant").Validate(fields, sizeof(ViewConstant));
+    }
+    {
+        const std::array fields{
+            gfx::MakeShaderField<decltype(InstanceConstant::model)>("model", offsetof(InstanceConstant, model)),
+        };
+        program.ReflectStorageStruct("InstanceConstant").Validate(fields, sizeof(InstanceConstant));
+    }
+    {
+        const std::array fields{
+            gfx::MakeShaderField<decltype(DrawBindlessInfo::frame_constant)>("frame_constant", offsetof(DrawBindlessInfo, frame_constant)),
+            gfx::MakeShaderField<decltype(DrawBindlessInfo::instance_constant)>("instance_constant", offsetof(DrawBindlessInfo, instance_constant)),
+            gfx::MakeShaderField<decltype(DrawBindlessInfo::instance_index)>("instance_index", offsetof(DrawBindlessInfo, instance_index)),
+            gfx::MakeShaderField<decltype(DrawBindlessInfo::instance_stride)>("instance_stride", offsetof(DrawBindlessInfo, instance_stride)),
+            gfx::MakeShaderField<decltype(DrawBindlessInfo::material_data)>("material_data", offsetof(DrawBindlessInfo, material_data)),
+            gfx::MakeShaderField<decltype(DrawBindlessInfo::sampler)>("base_sampler", offsetof(DrawBindlessInfo, sampler)),
+        };
+        program.ReflectStorageStruct("BindlessInfo").Validate(fields, sizeof(DrawBindlessInfo));
+    }
+}
+
 passes::GBuffer::GBuffer(gfx::Device& device, gfx::BindlessUtils& bindings, const gfx::ShaderCompiler& compiler, ShaderSource shader)
-    : m_Device(device), m_Bindings(bindings), m_ShaderCompiler(compiler), m_Shader(std::move(shader)) {}
+    : m_Device(device), m_Bindings(bindings), m_ShaderCompiler(compiler), m_Shader(std::move(shader)) {
+    if (m_Device.device_type == gfx::Device::Type::Mock) return;
+    const auto target  = m_Device.device_type == gfx::Device::Type::DX12 ? gfx::ShaderTarget::DXIL : m_Device.device_type == gfx::Device::Type::Metal ? gfx::ShaderTarget::Metal
+                                                                                                                                                      : gfx::ShaderTarget::SPIRV;
+    const auto program = m_ShaderCompiler.LoadProgram({.modules = {{.source_code = m_Shader.code, .path = m_Shader.path}}}, target);
+    ValidateShaderLayout(*program);
+    m_MaterialLayout = program->ReflectStorageStruct("MaterialData");
+}
 
 void passes::GBuffer::EnsureResources() {
     if (m_AlbedoPipeline != nullptr &&
@@ -480,6 +524,13 @@ void passes::GBuffer::BuildAlbedoPass(rg::RenderGraph& graph, RenderDrawState& d
     }
 
     const auto draw_count = CountDraws(draw_state);
+    const auto batches    = render::BuildRenderBatches(std::span<const InstanceInfo>(draw_state.instance_infos),
+                                                       [&](const auto& material) {
+                                                        if (!material) return false;
+                                                        const auto found = draw_state.material_infos.find(material.get());
+                                                        return found != draw_state.material_infos.end() && found->second.pipeline &&
+                                                               found->second.pass_participation.Participates(MaterialPass::GBuffer);
+                                                       });
 
     std::unordered_map<rg::GPUBufferHandle, rg::GPUBufferEdgeHandle> material_accesses;
     rg::RenderPassBuilder                                            builder(render_graph);
@@ -531,7 +582,7 @@ void passes::GBuffer::BuildAlbedoPass(rg::RenderGraph& graph, RenderDrawState& d
         builder.ReadAsIndices(mesh_info.indices);
     }
 
-    builder.SetExecutor([&draw_state, desc, material_accesses, frame_constant_buffer_access, instance_constant_buffer_access, bindless_info_buffer_access](const rg::RenderGraph&, const rg::RenderPassNode& pass) {
+    builder.SetExecutor([&draw_state, batches, desc, material_accesses, frame_constant_buffer_access, instance_constant_buffer_access, bindless_info_buffer_access](const rg::RenderGraph&, const rg::RenderPassNode& pass) {
         auto& cmd = pass.GetCmd();
 
         pass.Resolve(frame_constant_buffer_access).GetMappedSpan<FrameConstant>().front() = desc.frame_constant;
@@ -568,45 +619,44 @@ void passes::GBuffer::BuildAlbedoPass(rg::RenderGraph& graph, RenderDrawState& d
         }
 
         std::size_t draw_index = 0;
-        for (const auto& instance_info : draw_state.instance_infos) {
-            const auto& mesh_info = draw_state.mesh_infos.at({instance_info.mesh.get(), instance_info.deformed_vertices.get(), instance_info.skin_pose.get()});
+        for (const auto& batch : batches) {
+            const auto& instance_info = draw_state.instance_infos[batch.first_instance];
+            const auto& mesh_info     = draw_state.mesh_infos.at({instance_info.mesh.get(), instance_info.deformed_vertices.get(), instance_info.skin_pose.get()});
+            const auto& sub_mesh      = batch.sub_mesh;
+            if (!sub_mesh.material) continue;
+            const auto material_info_iter = draw_state.material_infos.find(sub_mesh.material.get());
+            if (material_info_iter == draw_state.material_infos.end()) continue;
+            const auto& material_info = material_info_iter->second;
+            if (!material_info.pass_participation.Participates(MaterialPass::GBuffer)) continue;
+            if (!material_info.pipeline) continue;
+            auto& pipeline = *material_info.pipeline;
 
-            for (const auto& sub_mesh : instance_info.SubMeshes()) {
-                if (!sub_mesh.material) continue;
-                const auto material_info_iter = draw_state.material_infos.find(sub_mesh.material.get());
-                if (material_info_iter == draw_state.material_infos.end()) continue;
-                const auto& material_info = material_info_iter->second;
-                if (!material_info.pass_participation.Participates(MaterialPass::GBuffer)) continue;
-                if (!material_info.pipeline) continue;
-                auto& pipeline = *material_info.pipeline;
+            cmd.SetPipeline(pipeline);
 
-                cmd.SetPipeline(pipeline);
+            bindless_infos[draw_index] = {
+                .frame_constant    = pass.Resolve(frame_constant_buffer_access).GetBindlessHandle(),
+                .instance_constant = pass.Resolve(instance_constant_buffer_access).GetBindlessHandle(),
+                .instance_index    = static_cast<std::uint32_t>(instance_info.instance_index),
+                .instance_stride   = static_cast<std::uint32_t>(pass.Resolve(instance_constant_buffer_access).GetDesc().element_stride),
+                .material_data     = pass.Resolve(material_accesses.at(material_info.material_data)).GetBindlessHandle(),
+                .sampler           = pass.Resolve(desc.sampler).GetBindlessHandle(),
+            };
 
-                bindless_infos[draw_index] = {
-                    .frame_constant    = pass.Resolve(frame_constant_buffer_access).GetBindlessHandle(),
-                    .instance_constant = pass.Resolve(instance_constant_buffer_access).GetBindlessHandle(),
-                    .instance_index    = static_cast<std::uint32_t>(instance_info.instance_index),
-                    .instance_stride   = static_cast<std::uint32_t>(pass.Resolve(instance_constant_buffer_access).GetDesc().element_stride),
-                    .material_data     = pass.Resolve(material_accesses.at(material_info.material_data)).GetBindlessHandle(),
-                    .sampler           = pass.Resolve(desc.sampler).GetBindlessHandle(),
-                };
-
-                cmd.PushBindlessMetaInfo({
-                    .handle        = pass.Resolve(bindless_info_buffer_access).GetBindlessHandle(),
-                    .record_index  = static_cast<std::uint32_t>(draw_index),
-                    .record_stride = static_cast<std::uint32_t>(pass.Resolve(bindless_info_buffer_access).GetDesc().element_stride),
-                });
-                for (const auto& vertex_attr : pipeline.GetDesc().vertex_input_layout) {
-                    auto mesh_attr   = asset::semantic_to_vertex_attribute(vertex_attr.semantic);
-                    auto attr_handle = mesh_info.vertices[mesh_attr];
-                    if (attr_handle) {
-                        cmd.SetVertexBuffers(vertex_attr.binding, {{pass.Resolve(attr_handle)}}, {{0}});
-                    }
+            cmd.PushBindlessMetaInfo({
+                .handle        = pass.Resolve(bindless_info_buffer_access).GetBindlessHandle(),
+                .record_index  = static_cast<std::uint32_t>(draw_index),
+                .record_stride = static_cast<std::uint32_t>(pass.Resolve(bindless_info_buffer_access).GetDesc().element_stride),
+            });
+            for (const auto& vertex_attr : pipeline.GetDesc().vertex_input_layout) {
+                auto mesh_attr   = asset::semantic_to_vertex_attribute(vertex_attr.semantic);
+                auto attr_handle = mesh_info.vertices[mesh_attr];
+                if (attr_handle) {
+                    cmd.SetVertexBuffers(vertex_attr.binding, {{pass.Resolve(attr_handle)}}, {{0}});
                 }
-                cmd.SetIndexBuffer(pass.Resolve(mesh_info.indices), 0, mesh_info.index_format);
-                cmd.DrawIndexed(sub_mesh.index_count, 1, sub_mesh.index_offset, sub_mesh.vertex_offset);
-                ++draw_index;
             }
+            cmd.SetIndexBuffer(pass.Resolve(mesh_info.indices), 0, mesh_info.index_format);
+            cmd.DrawIndexed(sub_mesh.index_count, batch.instance_count, sub_mesh.index_offset, sub_mesh.vertex_offset);
+            ++draw_index;
         }
     });
 
@@ -627,6 +677,13 @@ void passes::GBuffer::BuildAttributePass(rg::RenderGraph& graph, RenderDrawState
     }
 
     const auto draw_count = CountDraws(draw_state);
+    const auto batches    = render::BuildRenderBatches(std::span<const InstanceInfo>(draw_state.instance_infos),
+                                                       [&](const auto& material) {
+                                                        if (!material) return false;
+                                                        const auto found = draw_state.material_infos.find(material.get());
+                                                        return found != draw_state.material_infos.end() && found->second.pipeline &&
+                                                               found->second.pass_participation.Participates(MaterialPass::GBuffer);
+                                                       });
 
     std::unordered_map<rg::GPUBufferHandle, rg::GPUBufferEdgeHandle> material_accesses;
     rg::RenderPassBuilder                                            builder(render_graph);
@@ -675,10 +732,12 @@ void passes::GBuffer::BuildAttributePass(rg::RenderGraph& graph, RenderDrawState
         if (!material_info.pass_participation.Participates(MaterialPass::GBuffer)) continue;
         const auto* material_pass = material_info.material ? material_info.material->FindPass(material_info.material_pass_contract) : nullptr;
         if (material_pass) {
+            if (m_Device.device_type != gfx::Device::Type::Mock)
+                m_MaterialLayout.Validate(asset::MaterialDataFields(material_pass->bindings), material_pass->material_data.GetDataSize());
             material_accesses[material_info.material_data] = builder.Read(material_info.material_data, {.offset = 0, .element_size = material_pass->material_data.GetDataSize(), .element_count = 1});
         }
     }
-    builder.SetExecutor([&draw_state, desc, material_accesses, frame_constant_access, instance_constant_access, bindless_info_access](const rg::RenderGraph&, const rg::RenderPassNode& pass) {
+    builder.SetExecutor([&draw_state, batches, desc, material_accesses, frame_constant_access, instance_constant_access, bindless_info_access](const rg::RenderGraph&, const rg::RenderPassNode& pass) {
         auto& cmd = pass.GetCmd();
 
         auto bindless_infos = pass.Resolve(bindless_info_access).GetMappedSpan<DrawBindlessInfo>();
@@ -701,40 +760,39 @@ void passes::GBuffer::BuildAttributePass(rg::RenderGraph& graph, RenderDrawState
         cmd.SetPipeline(pipeline);
 
         std::size_t draw_index = 0;
-        for (const auto& instance_info : draw_state.instance_infos) {
-            const auto& mesh_info = draw_state.mesh_infos.at({instance_info.mesh.get(), instance_info.deformed_vertices.get(), instance_info.skin_pose.get()});
+        for (const auto& batch : batches) {
+            const auto& instance_info = draw_state.instance_infos[batch.first_instance];
+            const auto& mesh_info     = draw_state.mesh_infos.at({instance_info.mesh.get(), instance_info.deformed_vertices.get(), instance_info.skin_pose.get()});
+            const auto& sub_mesh      = batch.sub_mesh;
+            if (!sub_mesh.material) continue;
+            const auto material_info_iter = draw_state.material_infos.find(sub_mesh.material.get());
+            if (material_info_iter == draw_state.material_infos.end()) continue;
+            const auto& material_info = material_info_iter->second;
+            if (!material_info.pass_participation.Participates(MaterialPass::GBuffer)) continue;
+            bindless_infos[draw_index] = {
+                .frame_constant    = pass.Resolve(frame_constant_access).GetBindlessHandle(),
+                .instance_constant = pass.Resolve(instance_constant_access).GetBindlessHandle(),
+                .instance_index    = static_cast<std::uint32_t>(instance_info.instance_index),
+                .instance_stride   = static_cast<std::uint32_t>(pass.Resolve(instance_constant_access).GetDesc().element_stride),
+                .material_data     = pass.Resolve(material_accesses.at(material_info.material_data)).GetBindlessHandle(),
+                .sampler           = pass.Resolve(desc.sampler).GetBindlessHandle(),
+            };
 
-            for (const auto& sub_mesh : instance_info.SubMeshes()) {
-                if (!sub_mesh.material) continue;
-                const auto material_info_iter = draw_state.material_infos.find(sub_mesh.material.get());
-                if (material_info_iter == draw_state.material_infos.end()) continue;
-                const auto& material_info = material_info_iter->second;
-                if (!material_info.pass_participation.Participates(MaterialPass::GBuffer)) continue;
-                bindless_infos[draw_index] = {
-                    .frame_constant    = pass.Resolve(frame_constant_access).GetBindlessHandle(),
-                    .instance_constant = pass.Resolve(instance_constant_access).GetBindlessHandle(),
-                    .instance_index    = static_cast<std::uint32_t>(instance_info.instance_index),
-                    .instance_stride   = static_cast<std::uint32_t>(pass.Resolve(instance_constant_access).GetDesc().element_stride),
-                    .material_data     = pass.Resolve(material_accesses.at(material_info.material_data)).GetBindlessHandle(),
-                    .sampler           = pass.Resolve(desc.sampler).GetBindlessHandle(),
-                };
-
-                cmd.PushBindlessMetaInfo({
-                    .handle        = pass.Resolve(bindless_info_access).GetBindlessHandle(),
-                    .record_index  = static_cast<std::uint32_t>(draw_index),
-                    .record_stride = static_cast<std::uint32_t>(pass.Resolve(bindless_info_access).GetDesc().element_stride),
-                });
-                for (const auto& vertex_attr : pipeline.GetDesc().vertex_input_layout) {
-                    auto mesh_attr   = asset::semantic_to_vertex_attribute(vertex_attr.semantic);
-                    auto attr_handle = mesh_info.vertices[mesh_attr];
-                    if (attr_handle) {
-                        cmd.SetVertexBuffers(vertex_attr.binding, {{pass.Resolve(attr_handle)}}, {{0}});
-                    }
+            cmd.PushBindlessMetaInfo({
+                .handle        = pass.Resolve(bindless_info_access).GetBindlessHandle(),
+                .record_index  = static_cast<std::uint32_t>(draw_index),
+                .record_stride = static_cast<std::uint32_t>(pass.Resolve(bindless_info_access).GetDesc().element_stride),
+            });
+            for (const auto& vertex_attr : pipeline.GetDesc().vertex_input_layout) {
+                auto mesh_attr   = asset::semantic_to_vertex_attribute(vertex_attr.semantic);
+                auto attr_handle = mesh_info.vertices[mesh_attr];
+                if (attr_handle) {
+                    cmd.SetVertexBuffers(vertex_attr.binding, {{pass.Resolve(attr_handle)}}, {{0}});
                 }
-                cmd.SetIndexBuffer(pass.Resolve(mesh_info.indices), 0, mesh_info.index_format);
-                cmd.DrawIndexed(sub_mesh.index_count, 1, sub_mesh.index_offset, sub_mesh.vertex_offset);
-                ++draw_index;
             }
+            cmd.SetIndexBuffer(pass.Resolve(mesh_info.indices), 0, mesh_info.index_format);
+            cmd.DrawIndexed(sub_mesh.index_count, batch.instance_count, sub_mesh.index_offset, sub_mesh.vertex_offset);
+            ++draw_index;
         }
     });
 

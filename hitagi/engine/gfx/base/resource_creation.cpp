@@ -221,41 +221,69 @@ void initialize_vulkan_texture(VulkanDevice& device, CommandQueues& queues, Vulk
     if (!initial_data.empty()) {
         logger->trace("Copy initial data to texture({})", fmt::styled(texture.GetName(), fmt::fg(fmt::color::green)));
         if (utils::has_flag(desc.usages, TextureUsageFlags::CopyDst)) {
-            // Transition image to General layout for host image copy
-            auto  context    = hitagi::gfx::CopyCommandContext::Create(device, queues, "HostImageCopy-Transition");
+            auto  context    = hitagi::gfx::CopyCommandContext::Create(device, queues, "TextureInitialUpload");
             auto& copy_queue = queues.Get(CommandType::Copy);
 
-            context->Begin();
-            context->ResourceBarrier(
-                {}, {},
-                {{
-                    texture.Transition(BarrierAccess::CopyDst, TextureLayout::Common, PipelineStage::Copy),
-                }});
-            context->End();
-            copy_queue.Submit({{*context}});
-            copy_queue.WaitIdle();
+            if (device.UsesHostImageCopy()) {
+                // Transition image to General layout for host image copy
+                context->Begin();
+                context->ResourceBarrier(
+                    {}, {},
+                    {{
+                        texture.Transition(BarrierAccess::CopyDst, TextureLayout::Common, PipelineStage::Copy),
+                    }});
+                context->End();
+                copy_queue.Submit({{*context}});
+                copy_queue.WaitIdle();
 
-            // Host-side copy via VK_EXT_host_image_copy
-            const vk::MemoryToImageCopyEXT region{
-                .pHostPointer      = initial_data.data(),
-                .memoryRowLength   = 0,
-                .memoryImageHeight = 0,
-                .imageSubresource  = {
-                    .aspectMask     = get_vk_image_aspect(desc),
-                    .mipLevel       = 0,
-                    .baseArrayLayer = 0,
-                    .layerCount     = desc.array_size,
-                },
-                .imageOffset = {.x = 0, .y = 0, .z = 0},
-                .imageExtent = {.width = desc.width, .height = desc.height, .depth = desc.depth},
-            };
+                // Host-side copy via VK_EXT_host_image_copy
+                const vk::MemoryToImageCopyEXT region{
+                    .pHostPointer      = initial_data.data(),
+                    .memoryRowLength   = 0,
+                    .memoryImageHeight = 0,
+                    .imageSubresource  = {
+                        .aspectMask     = get_vk_image_aspect(desc),
+                        .mipLevel       = 0,
+                        .baseArrayLayer = 0,
+                        .layerCount     = desc.array_size,
+                    },
+                    .imageOffset = {.x = 0, .y = 0, .z = 0},
+                    .imageExtent = {.width = desc.width, .height = desc.height, .depth = desc.depth},
+                };
 
-            device.GetDevice().copyMemoryToImageEXT(vk::CopyMemoryToImageInfoEXT{
-                .dstImage       = **image,
-                .dstImageLayout = vk::ImageLayout::eGeneral,
-                .regionCount    = 1,
-                .pRegions       = &region,
-            });
+                device.GetDevice().copyMemoryToImageEXT(vk::CopyMemoryToImageInfoEXT{
+                    .dstImage       = **image,
+                    .dstImageLayout = vk::ImageLayout::eGeneral,
+                    .regionCount    = 1,
+                    .pRegions       = &region,
+                });
+            } else {
+                // Portable staging buffer -> GPU copy fallback (required on Android/mobile GPUs without EXT_host_image_copy).
+                auto staging = GPUBuffer::Create(
+                    device,
+                    {
+                        .name   = std::pmr::string(std::format("{}-staging", texture.GetName())),
+                        .size   = initial_data.size(),
+                        .usages = GPUBufferUsageFlags::CopySrc | GPUBufferUsageFlags::MapWrite,
+                    },
+                    initial_data);
+
+                context->Begin();
+                context->ResourceBarrier(
+                    {}, {},
+                    {{
+                        texture.Transition(BarrierAccess::CopyDst, TextureLayout::CopyDst, PipelineStage::Copy),
+                    }});
+                context->CopyBufferToTexture(*staging, 0, texture, {0, 0, 0}, {desc.width, desc.height, desc.depth}, {});
+                context->ResourceBarrier(
+                    {}, {},
+                    {{
+                        texture.Transition(BarrierAccess::ShaderRead, TextureLayout::Common, PipelineStage::All),
+                    }});
+                context->End();
+                copy_queue.Submit({{*context}});
+                copy_queue.WaitIdle();
+            }
         } else {
             auto error_message = fmt::format(
                 "the texture({}) can not initialize with staging buffer without {}, the actual flags are {}",
@@ -483,7 +511,7 @@ auto Texture::Create(Device& device, CommandQueues& queues, BindlessUtils& bindi
 #endif
         case Device::Type::Vulkan: {
             auto& backend = dynamic_cast<VulkanDevice&>(device);
-            auto  texture = std::make_shared<VulkanImage>(backend.GetDevice(), backend.GetCustomAllocator(), backend.GetVmaAllocator(), backend.GetLogger(), std::move(desc), initial_data);
+            auto  texture = std::make_shared<VulkanImage>(backend.GetDevice(), backend.GetCustomAllocator(), backend.GetVmaAllocator(), backend.GetLogger(), std::move(desc), initial_data, backend.UsesHostImageCopy());
             initialize_vulkan_texture(backend, queues, *texture, initial_data);
             return texture;
         }

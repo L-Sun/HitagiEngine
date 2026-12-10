@@ -13,11 +13,14 @@ module;
 #include <pxr/usd/ar/resolver.h>
 #include <pxr/usd/ar/resolverContextBinder.h>
 #include <pxr/usd/sdf/assetPath.h>
+#include <pxr/usd/sdf/path.h>
 #include <pxr/usd/usd/prim.h>
+#include <pxr/usd/usd/relationship.h>
 #include <pxr/usd/usd/stage.h>
 #include <pxr/usd/usd/timeCode.h>
 #include <pxr/usd/usdGeom/camera.h>
 #include <pxr/usd/usdGeom/mesh.h>
+#include <pxr/usd/usdGeom/subset.h>
 #include <pxr/usd/usdGeom/primvarsAPI.h>
 #include <pxr/usd/usdGeom/tokens.h>
 #include <pxr/usd/usdGeom/xformable.h>
@@ -40,6 +43,9 @@ module;
 #include <pxr/usd/usdSkel/root.h>
 #include <pxr/usd/usdSkel/skeleton.h>
 #include <pxr/usd/usdSkel/animation.h>
+#include <pxr/usd/usdSkel/blendShape.h>
+#include <pxr/usd/usdSkel/blendShapeQuery.h>
+#include <pxr/usd/usdSkel/inbetweenShape.h>
 
 export module interop.usd;
 
@@ -56,11 +62,13 @@ using ::PXR_INTERNAL_NS::GfVec3h;
 using ::PXR_INTERNAL_NS::GfVec4f;
 using ::PXR_INTERNAL_NS::SdfAssetPath;
 using ::PXR_INTERNAL_NS::SdfPath;
+using ::PXR_INTERNAL_NS::SdfPathVector;
 using ::PXR_INTERNAL_NS::TfToken;
 using ::PXR_INTERNAL_NS::TfTokenVector;
 using ::PXR_INTERNAL_NS::UsdGeomCamera;
 using ::PXR_INTERNAL_NS::UsdGeomMesh;
 using ::PXR_INTERNAL_NS::UsdGeomPrimvarsAPI;
+using ::PXR_INTERNAL_NS::UsdGeomSubset;
 using ::PXR_INTERNAL_NS::UsdGeomTokens;
 using ::PXR_INTERNAL_NS::UsdGeomXformable;
 using ::PXR_INTERNAL_NS::UsdInterpolationTypeHeld;
@@ -80,7 +88,10 @@ using ::PXR_INTERNAL_NS::UsdShadeTokens;
 using ::PXR_INTERNAL_NS::UsdSkelAnimation;
 using ::PXR_INTERNAL_NS::UsdSkelAnimQuery;
 using ::PXR_INTERNAL_NS::UsdSkelBindingAPI;
+using ::PXR_INTERNAL_NS::UsdSkelBlendShape;
+using ::PXR_INTERNAL_NS::UsdSkelBlendShapeQuery;
 using ::PXR_INTERNAL_NS::UsdSkelCache;
+using ::PXR_INTERNAL_NS::UsdSkelInbetweenShape;
 using ::PXR_INTERNAL_NS::UsdSkelRoot;
 using ::PXR_INTERNAL_NS::UsdSkelSkeleton;
 using ::PXR_INTERNAL_NS::UsdSkelSkeletonQuery;

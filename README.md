@@ -15,11 +15,11 @@ Hitagi Engine is an experimental game engine written with C++23 modules and buil
 - **Core**: `core::Runtime` bootstraps logging, pmr memory pools, IO and [Taskflow](https://github.com/taskflow/taskflow) jobs; `App` assembles ECS Worlds through plugins with explicit dependency injection
 - **Math**: a 3D math library with swizzle support and optional [ISPC](https://github.com/ispc/ispc) acceleration; matrices are row-major on both CPU and GPU
 - **Graphics (gfx)**: a graphics API abstraction with DX12, Vulkan, Metal, and mock backends, bindless resources, and a render graph
-- **Render**: PBR, Toon and deferred renderer plugins sharing a `RenderContext` in a child App/World for graph execution and presentation; GUI drawing, including PocketJS text, remains a separate composable utility
+- **Render**: PBR, Toon and deferred renderer plugins sharing a `RenderContext` in a child App/World for graph execution and presentation; GUI drawing, including atlas text, remains a separate composable utility
 - **Asset**: runtime resources (textures, materials, meshes, cameras, lights, scenes) loaded from a cooked binary format, with GPU residency management in `AssetService`
 - **ECS**: archetype-based entities, filters, and system scheduling
 - **Physics**: integration of [Jolt Physics](https://github.com/jrouwe/JoltPhysics)
-- **GUI and input**: [PocketJS](https://pocketjs.dev/) with Solid/TSX components and engine HID input
+- **GUI and input**: native C++23 immediate controls, layout, text editing and Slang GPU rendering and engine HID input
 - **Platform**: Win32 on Windows, SDL3 elsewhere
 - **Asset authoring**: OpenUSD import, material source metadata, renderer-agnostic material graph compilation against renderer-supplied pass templates, and asset cooking
 
@@ -33,7 +33,9 @@ Platform status: Windows is the primary target. One CI workflow uses a matrix fo
 | [hitagi/editor/](hitagi/editor) | Editor Framework: USD import, material graphs, and asset cooking |
 | [hitagi/interop/](hitagi/interop) | Module bridges for third-party dependencies (`interop.<library>`) |
 | [hitagi/engine/render/](hitagi/engine/render) | PBR, Toon and deferred renderer resources/plugins; shared render execution and material pass templates |
-| [assets/](assets) | Shaders, fonts, materials, scenes, and cooked assets |
+| [hitagi/engine/assets/](hitagi/engine/assets) | Engine built-in shaders (`core/`, `render/`, `gui/`) and default UI fonts (`engine://`) |
+| [examples/](examples) | Self-contained example apps (e.g. `usd-viewer`), each with its own `assets/` (`game://`) |
+| [tests/fixtures/](tests/fixtures) | Unit/golden test scenes and image fixtures |
 | [docs/](docs) | Architecture, asset, and development documentation |
 | [tools/](tools) | Blender extension for static-mesh USD export, import, and validation |
 | [xmake/](xmake) | Local package recipes, rules, and build scripts |
@@ -49,9 +51,8 @@ Platform status: Windows is the primary target. One CI workflow uses a matrix fo
 2. [XMake](https://xmake.io/#/guide/installation)
 3. [Vulkan SDK](https://vulkan.lunarg.com/sdk/home)
 4. [ISPC](https://github.com/ispc/ispc/releases), available on `PATH` (optional; disable with `--ispc=n`)
-5. [Rust](https://rustup.rs/) (MSVC target) and [Bun](https://bun.sh/) for PocketJS
 
-Other third-party dependencies are downloaded and built during configuration/build, so keep a network connection available. OpenUSD belongs to the editor authoring target. PocketJS's runtime and host-side UI compiler are pinned, checksum-verified local recipes under `xmake/packages/p/`, installed and cached by XMake. Cargo builds the runtime with `-j 1`; Bun and Cargo must be available on `PATH`.
+Other third-party dependencies are downloaded and built during configuration/build, so keep a network connection available. OpenUSD belongs to the editor authoring target. The native GUI requires no separate script compiler or runtime.
 
 ### Configure and Build
 
@@ -106,7 +107,7 @@ xmake r asset_pipeline_tests
 
 - [Overall abstraction design](docs/architecture/overview.md): Engine, Editor Framework, Game, and Game Editor responsibilities and integration
 - [Dependency injection](docs/architecture/dependency_injection.md)
-- [PocketJS integration](docs/architecture/pocketjs.md): illustrated build, input, DrawList adaptation, and GPU rendering flow
+- [GUI architecture](docs/architecture/gui.md): native controls, DPI-aware atlas text and GPU rendering
 - [Asset module](docs/assets/README.md): resource lifecycle, materials, and the cooked binary format
 - [Interop boundaries](docs/development/interop.md)
 - [Debugging on Windows](docs/development/debugging.md)

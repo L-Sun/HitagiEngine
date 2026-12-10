@@ -1,4 +1,5 @@
 module;
+#include <cstddef>
 #include "interop/tracy_macros.hpp"
 export module render:toon_renderer;
 import interop.tracy;
@@ -33,15 +34,19 @@ struct ToonMaterialDesc {
     float                           opacity            = 1.0f;
     bool                            alpha_cutout       = false;
     float                           alpha_cutoff       = 0.5f;
+    bool                            alpha_blend        = false;
 };
-inline constexpr std::string_view kToonOutlineContract = "ToonOutline";
+inline constexpr std::string_view kToonOutlineContract     = "ToonOutline";
+inline constexpr std::string_view kToonTransparentContract = "ToonTransparent";
 auto                              CreateToonMaterialParameters(const ToonMaterialDesc& desc) -> asset::MaterialParameters;
 auto                              ToonMaterialDefaults() -> asset::MaterialParameters;
 auto                              ToonForwardPassTemplate() -> asset::MaterialPassTemplate;
 auto                              ToonOutlinePassTemplate() -> asset::MaterialPassTemplate;
+auto                              ToonTransparentPassTemplate() -> asset::MaterialPassTemplate;
 // Stock runtime materials need no editor/compiler dependency. Share these passes
 // across materials, then supply independent parameter values.
 auto CreateToonMaterialPasses() -> std::pmr::vector<asset::MaterialPass>;
+auto CreateToonTransparentMaterialPasses() -> std::pmr::vector<asset::MaterialPass>;
 auto CreateToonMaterial(const ToonMaterialDesc& desc = {}, std::string_view name = "Toon") -> std::shared_ptr<asset::Material>;
 
 using render::RenderDrawItem;
@@ -89,7 +94,7 @@ public:
 private:
     render::GpuSkinning m_Skinning;
     auto CountRenderableSubMeshes(const RenderRequest& request, std::string_view contract) const -> std::size_t;
-    auto BuildPass(rg::RenderGraph& graph, const RenderRequest& request, rg::TextureHandle depth, std::string_view contract, bool clear) -> RenderResult;
+    auto BuildUnifiedPass(rg::RenderGraph& graph, const RenderRequest& request, rg::TextureHandle color, rg::TextureHandle depth) -> RenderResult;
     auto Resolve(rg::RenderGraph& graph, const RenderResult& source, rg::TextureHandle target) -> RenderResult;
 
     hitagi::gfx::Device&                  m_Device;
@@ -122,9 +127,59 @@ struct ToonBindlessInfo {
     gfx::BindlessHandle sampler;
 };
 
+void ValidateShaderLayouts(const gfx::ShaderProgram& program);
+void ValidateResolveShaderLayout(const gfx::ShaderProgram& program);
+
 }  // namespace hitagi::render::toon
 
 namespace hitagi::render::toon {
+
+void ValidateShaderLayouts(const gfx::ShaderProgram& program) {
+    {
+        const std::array fields{
+            gfx::MakeShaderField<decltype(ToonFrameConstant::view)>("view", offsetof(ToonFrameConstant, view)),
+            gfx::MakeShaderField<decltype(ToonFrameConstant::projection)>("projection", offsetof(ToonFrameConstant, projection)),
+            gfx::MakeShaderField<decltype(ToonFrameConstant::proj_view)>("proj_view", offsetof(ToonFrameConstant, proj_view)),
+            gfx::MakeShaderField<decltype(ToonFrameConstant::light_direction)>("light_direction", offsetof(ToonFrameConstant, light_direction)),
+            gfx::MakeShaderField<decltype(ToonFrameConstant::light_color)>("light_color", offsetof(ToonFrameConstant, light_color)),
+            gfx::MakeShaderField<decltype(ToonFrameConstant::viewport)>("viewport", offsetof(ToonFrameConstant, viewport)),
+        };
+        program.ReflectStorageStruct("FrameConstant").Validate(fields, sizeof(ToonFrameConstant));
+    }
+    {
+        const std::array fields{
+            gfx::MakeShaderField<decltype(ToonInstanceConstant::model)>("model", offsetof(ToonInstanceConstant, model)),
+            gfx::MakeShaderField<decltype(ToonInstanceConstant::normal_matrix)>("normal_matrix", offsetof(ToonInstanceConstant, normal_matrix)),
+        };
+        program.ReflectStorageStruct("InstanceConstant").Validate(fields, sizeof(ToonInstanceConstant));
+    }
+    {
+        const std::array fields{
+            gfx::MakeShaderField<decltype(ToonBindlessInfo::frame_constant)>("frame_constant", offsetof(ToonBindlessInfo, frame_constant)),
+            gfx::MakeShaderField<decltype(ToonBindlessInfo::instance_constant)>("instance_constant", offsetof(ToonBindlessInfo, instance_constant)),
+            gfx::MakeShaderField<decltype(ToonBindlessInfo::instance_index)>("instance_index", offsetof(ToonBindlessInfo, instance_index)),
+            gfx::MakeShaderField<decltype(ToonBindlessInfo::instance_stride)>("instance_stride", offsetof(ToonBindlessInfo, instance_stride)),
+            gfx::MakeShaderField<decltype(ToonBindlessInfo::material_data)>("material_data", offsetof(ToonBindlessInfo, material_data)),
+            gfx::MakeShaderField<decltype(ToonBindlessInfo::sampler)>("sampler", offsetof(ToonBindlessInfo, sampler)),
+        };
+        program.ReflectStorageStruct("BindlessInfo").Validate(fields, sizeof(ToonBindlessInfo));
+    }
+}
+
+struct ResolveBindings {
+    gfx::BindlessHandle color;
+    gfx::BindlessHandle depth;
+};
+
+void ValidateResolveShaderLayout(const gfx::ShaderProgram& program) {
+    {
+        const std::array fields{
+            gfx::MakeShaderField<decltype(ResolveBindings::color)>("color", offsetof(ResolveBindings, color)),
+            gfx::MakeShaderField<decltype(ResolveBindings::depth)>("depth", offsetof(ResolveBindings, depth)),
+        };
+        program.ReflectStorageStruct("ResolveBindings").Validate(fields, sizeof(ResolveBindings));
+    }
+}
 
 auto ToonRenderer::Capture(const RenderFrame& frame) -> FrameBuilder {
     return [this, view = frame.view, draw_items = std::pmr::vector<RenderDrawItem>(frame.draw_items.begin(), frame.draw_items.end()), light = frame.light](rg::RenderGraph& graph, rg::TextureHandle target) {
@@ -141,9 +196,11 @@ struct ToonDrawRecord {
     std::pmr::vector<std::pair<std::uint8_t, rg::GPUBufferHandle>> vertex_buffers;
     rg::GPUBufferHandle                                            indices;
     gfx::Format                                                    index_format = gfx::Format::R32_UINT;
-    rg::GPUBufferHandle                                            material_data_handle;
+    std::size_t                                                    material_offset       = 0;
+    std::size_t                                                    material_aligned_size = 0;
     std::shared_ptr<gfx::RenderPipeline>                           pipeline;
     std::size_t                                                    instance_index = 0;
+    std::uint32_t                                                  instance_count = 1;
 };
 
 void UploadMaterialData(
@@ -165,14 +222,14 @@ auto MakeFrameConstant(const RenderRequest& request, const gfx::TextureDesc& tar
     return {.view = view.view, .projection = view.projection, .proj_view = view.projection * view.view, .light_direction = view.view * math::vec4f(direction, 0.0f), .light_color = {light.color[0], light.color[1], light.color[2], std::max(0.0f, light.intensity)}, .viewport = {float(target.width), float(target.height), (supersampling ? 2.0f : 1.0f) / target.width, (supersampling ? 2.0f : 1.0f) / target.height}};
 }
 
-auto CreateDepthTarget(rg::RenderGraph& graph, const gfx::TextureDesc& color_desc) -> rg::TextureHandle {
+auto CreateDepthTarget(rg::RenderGraph& graph, const gfx::TextureDesc& color_desc, bool needs_srv = true) -> rg::TextureHandle {
     return graph.Create(gfx::TextureDesc{
         .name        = "ToonDepth",
         .width       = color_desc.width,
         .height      = color_desc.height,
         .format      = gfx::Format::D32_FLOAT,
         .clear_value = gfx::ClearDepthStencil{.depth = 1.0f},
-        .usages      = gfx::TextureUsageFlags::DepthStencil | gfx::TextureUsageFlags::SRV,
+        .usages      = gfx::TextureUsageFlags::DepthStencil | (needs_srv ? gfx::TextureUsageFlags::SRV : gfx::TextureUsageFlags{}),
     });
 }
 
@@ -196,7 +253,7 @@ auto ToonMaterialDefaults() -> asset::MaterialParameters { return CreateToonMate
 
 auto ToonForwardPassTemplate() -> asset::MaterialPassTemplate {
     return {.contract = std::pmr::string(kToonForwardContract),
-            .shell    = {.name = "toon_forward"},
+            .shell    = {.name = "toon_forward", .path = "engine://shaders/render/toon_forward.slang"},
             .stages   = {{.type = gfx::ShaderType::Vertex, .entry = "VSMain"},
                          {.type = gfx::ShaderType::Pixel, .entry = "PSMain"}},
             .pipeline = {.assembly_state       = {.primitive = gfx::PrimitiveTopology::TriangleList},
@@ -216,7 +273,24 @@ auto ToonOutlinePassTemplate() -> asset::MaterialPassTemplate {
     return pass;
 }
 
-auto CreateToonMaterialPasses() -> std::pmr::vector<asset::MaterialPass> {
+auto ToonTransparentPassTemplate() -> asset::MaterialPassTemplate {
+    auto pass                                            = ToonForwardPassTemplate();
+    pass.contract                                        = kToonTransparentContract;
+    pass.pipeline.depth_stencil_state.depth_write_enable = false;
+    pass.pipeline.depth_stencil_state.depth_compare_op   = gfx::CompareOp::LessEqual;
+    pass.pipeline.blend_state                            = {
+        .blend_enable           = true,
+        .src_color_blend_factor = gfx::BlendFactor::SrcAlpha,
+        .dst_color_blend_factor = gfx::BlendFactor::InvSrcAlpha,
+        .color_blend_op         = gfx::BlendOp::Add,
+        .src_alpha_blend_factor = gfx::BlendFactor::One,
+        .dst_alpha_blend_factor = gfx::BlendFactor::InvSrcAlpha,
+        .alpha_blend_op         = gfx::BlendOp::Add,
+    };
+    return pass;
+}
+
+auto CreateToonMaterialPassesFor(std::span<const asset::MaterialPassTemplate> templates) -> std::pmr::vector<asset::MaterialPass> {
     std::pmr::vector<asset::MaterialBinding> bindings;
     std::string                              assignments;
     for (const auto& parameter : ToonMaterialDefaults()) {
@@ -237,11 +311,11 @@ struct Material : IMaterial {{
         const MaterialData data = context.material_data.load<MaterialData>();
         {}
         if (hitagi::valid(data.base_color_texture.handle)) {{
-            // Select at compile time: a runtime flag leaves fragment-only
-            // implicit LOD instructions reachable from VSOutline in Debug SPIR-V.
+            // Select at compile time: VSOutline only reads surface.outline_width,
+            // so skip sampling the 2K base-color texture in the vertex shader.
             __stage_switch {{
                 case vertex:
-                    surface.base_color *= data.base_color_texture.sample_level<float4>(context.sampler, input.uv, 0.0);
+                    break;
                 case fragment:
                     surface.base_color *= data.base_color_texture.sample<float4>(context.sampler, input.uv);
             }}
@@ -251,7 +325,7 @@ struct Material : IMaterial {{
 )",
                                                     layout, assignments))};
     std::pmr::vector<asset::MaterialPass> passes;
-    for (auto pass_template : {ToonForwardPassTemplate(), ToonOutlinePassTemplate()}) {
+    for (const auto& pass_template : templates) {
         std::pmr::vector<std::shared_ptr<asset::Shader>> shaders;
         for (const auto& stage : pass_template.stages) {
             shaders.emplace_back(std::make_shared<asset::Shader>(gfx::ShaderDesc{
@@ -268,8 +342,21 @@ struct Material : IMaterial {{
     return passes;
 }
 
+auto CreateToonMaterialPasses() -> std::pmr::vector<asset::MaterialPass> {
+    const std::array templates{ToonForwardPassTemplate(), ToonOutlinePassTemplate()};
+    return CreateToonMaterialPassesFor(templates);
+}
+
+auto CreateToonTransparentMaterialPasses() -> std::pmr::vector<asset::MaterialPass> {
+    const std::array templates{ToonTransparentPassTemplate()};
+    return CreateToonMaterialPassesFor(templates);
+}
+
 auto CreateToonMaterial(const ToonMaterialDesc& desc, std::string_view name) -> std::shared_ptr<asset::Material> {
-    return std::make_shared<asset::Material>(CreateToonMaterialParameters(desc), CreateToonMaterialPasses(), name);
+    return std::make_shared<asset::Material>(
+        CreateToonMaterialParameters(desc),
+        desc.alpha_blend ? CreateToonTransparentMaterialPasses() : CreateToonMaterialPasses(),
+        name);
 }
 
 ToonRenderer::ToonRenderer(const asset::ResourceLoadContext& load_context, ToonSettings settings)
@@ -282,7 +369,11 @@ ToonRenderer::ToonRenderer(const asset::ResourceLoadContext& load_context, ToonS
                                                                                                                                                .min_filter    = gfx::FilterMode::Linear,
                                                                                                                                                .mipmap_filter = gfx::FilterMode::Linear,
                                                                                                                                            })),
-      m_Settings(settings) {}
+      m_Settings(settings) {
+    if (m_Device.device_type == gfx::Device::Type::Mock || !m_LoadContext.shader_compiler.HasLiveCompiler()) return;
+    ValidateShaderLayouts(*m_LoadContext.shader_compiler.LoadProgram({.modules = {{.name = "toon_forward", .path = "engine://shaders/render/toon_forward.slang"}}}, m_Device.device_type == gfx::Device::Type::DX12 ? gfx::ShaderTarget::DXIL : m_Device.device_type == gfx::Device::Type::Metal ? gfx::ShaderTarget::Metal
+                                                                                                                                                                                                                                           : gfx::ShaderTarget::SPIRV));
+}
 
 auto ToonRenderer::CountRenderableSubMeshes(const RenderRequest& request, std::string_view contract) const -> std::size_t {
     std::size_t count = 0;
@@ -310,28 +401,43 @@ auto ToonRenderer::Build(rg::RenderGraph& graph, const RenderRequest& request) -
         target_desc.usages = gfx::TextureUsageFlags::RenderTarget | gfx::TextureUsageFlags::SRV;
         raster_target      = graph.Create(target_desc);
     }
-    auto depth  = CreateDepthTarget(graph, target_desc);
-    auto result = BuildPass(graph, {.frame = request.frame, .target = raster_target}, depth, kToonForwardContract, true);
-    if (CountRenderableSubMeshes(request, kToonOutlineContract)) {
-        result = BuildPass(graph, {.frame = request.frame, .target = graph.MoveFrom(result.color)},
-                           graph.MoveFrom(result.depth), kToonOutlineContract, false);
+    auto depth = CreateDepthTarget(graph, target_desc, m_Settings.supersampling);
+    {
+        std::pmr::vector<render::GpuSkinning::BatchItem> skin_batch;
+        skin_batch.reserve(request.frame.draw_items.size());
+        for (const auto& item : request.frame.draw_items) {
+            if (!item.mesh || item.mesh->Empty() || item.deformed_vertices || !item.skin_pose) continue;
+            skin_batch.push_back({item.mesh->vertices, item.skin_pose});
+        }
+        if (!skin_batch.empty()) {
+            m_Skinning.BuildBatch(graph, m_LoadContext, skin_batch);
+        }
     }
+    auto result = BuildUnifiedPass(graph, {.frame = request.frame, .target = raster_target}, raster_target, depth);
     return m_Settings.supersampling ? Resolve(graph, result, request.target) : result;
 }
 
-auto ToonRenderer::BuildPass(rg::RenderGraph& graph, const RenderRequest& request, rg::TextureHandle depth,
-                             std::string_view contract, bool clear) -> RenderResult {
-    ZoneScopedNS("Toon.BuildPass", 0);
-    const auto color = request.target;
+auto ToonRenderer::BuildUnifiedPass(rg::RenderGraph& graph, const RenderRequest& request, rg::TextureHandle color,
+                                    rg::TextureHandle depth) -> RenderResult {
+    ZoneScopedNS("Toon.BuildUnifiedPass", 0);
     if (!graph.IsValid(color)) return {};
 
     const auto color_desc = graph.GetResourceDesc(color);
-    const auto draw_count = CountRenderableSubMeshes(request, contract);
-    if (draw_count == 0) {
+    constexpr std::array<std::string_view, 3> kContracts{
+        kToonForwardContract,
+        kToonOutlineContract,
+        kToonTransparentContract,
+    };
+
+    std::size_t total_draws = 0;
+    for (const auto contract : kContracts) {
+        total_draws += CountRenderableSubMeshes(request, contract);
+    }
+    if (total_draws == 0) {
         rg::RenderPassBuilder builder(graph);
         builder.SetName("ToonClear");
-        builder.SetRenderTarget(color, clear);
-        builder.SetDepthStencil(depth, clear);
+        builder.SetRenderTarget(color, true);
+        builder.SetDepthStencil(depth, true);
         builder.SetExecutor([](const rg::RenderGraph&, const rg::RenderPassNode&) {});
         builder.Finish();
         return {.color = color, .depth = depth};
@@ -349,7 +455,7 @@ auto ToonRenderer::BuildPass(rg::RenderGraph& graph, const RenderRequest& reques
         }
     }
 
-    auto frame_constant    = graph.Create({
+    auto frame_constant = graph.Create({
         .name   = "ToonFrameConstant",
         .size   = utils::align(sizeof(ToonFrameConstant), gfx::GPUBuffer::GetStorageViewRequirements(graph.GetDevice()).size_alignment),
         .usages = gfx::GPUBufferUsageFlags::StorageRead | gfx::GPUBufferUsageFlags::MapWrite,
@@ -359,26 +465,40 @@ auto ToonRenderer::BuildPass(rg::RenderGraph& graph, const RenderRequest& reques
         .size   = sizeof(ToonInstanceConstant) * std::max<std::size_t>(1, request.frame.draw_items.size()),
         .usages = gfx::GPUBufferUsageFlags::StorageRead | gfx::GPUBufferUsageFlags::MapWrite,
     });
-    auto bindless_info     = graph.Create({
+    auto bindless_info = graph.Create({
         .name   = "ToonBindlessInfo",
-        .size   = sizeof(ToonBindlessInfo) * draw_count,
+        .size   = sizeof(ToonBindlessInfo) * total_draws,
         .usages = gfx::GPUBufferUsageFlags::StorageRead | gfx::GPUBufferUsageFlags::MapWrite,
     });
 
-    std::pmr::vector<ToonDrawRecord> draw_records;
-    draw_records.reserve(draw_count);
-    std::size_t instance_index = 0;
-    for (const auto& item : request.frame.draw_items) {
-        if (!item.mesh || item.mesh->Empty()) {
-            ++instance_index;
-            continue;
-        }
-        const auto& skin_streams = m_Skinning.Build(graph, m_LoadContext, item.mesh->vertices,
-            item.deformed_vertices ? nullptr : item.skin_pose);
-        for (const auto& sub_mesh : item.SubMeshes()) {
-            ZoneScopedNS("Toon.BuildDrawRecord", 0);
-            if (!IsRenderableToonMaterial(sub_mesh.material, contract)) continue;
+    const auto storage_req = gfx::GPUBuffer::GetStorageViewRequirements(graph.GetDevice());
+    std::size_t packed_material_bytes = 0;
 
+    // Deduplicate identical material data slices across contracts (e.g. Forward + Outline share MaterialData).
+    struct PackedSlice {
+        std::size_t offset       = 0;
+        std::size_t aligned_size = 0;
+        core::Buffer data;
+    };
+    std::pmr::unordered_map<const asset::Material*, std::pmr::vector<PackedSlice>> packed_by_material;
+
+    std::pmr::vector<ToonDrawRecord> draw_records;
+    draw_records.reserve(total_draws);
+    for (const auto contract : kContracts) {
+        if (CountRenderableSubMeshes(request, contract) == 0) continue;
+        const auto batches = BuildRenderBatches(request.frame.draw_items, [&](const auto& material) {
+            if (!IsRenderableToonMaterial(material, contract)) return false;
+            if (contract == kToonOutlineContract) {
+                if (const auto width = material->template GetParameter<float>("outline_width"); width && *width <= 0.0f) return false;
+            }
+            return true;
+        });
+        for (const auto& batch : batches) {
+            ZoneScopedNS("Toon.BuildDrawRecord", 0);
+            const auto& item         = request.frame.draw_items[batch.first_instance];
+            const auto& sub_mesh     = batch.sub_mesh;
+            const auto& skin_streams = m_Skinning.Build(graph, m_LoadContext, item.mesh->vertices,
+                                                        item.deformed_vertices ? nullptr : item.skin_pose);
             sub_mesh.material->Load(m_LoadContext);
             const auto* material_pass = sub_mesh.material->FindPass(contract);
             if (!material_pass) continue;
@@ -386,26 +506,38 @@ auto ToonRenderer::BuildPass(rg::RenderGraph& graph, const RenderRequest& reques
             auto material_pipeline = CreateToonMaterialPipeline(m_LoadContext, *material_pass);
             if (!material_pipeline) continue;
 
-            auto material_data = material_pass->material_data;
-
-            auto material_data_handle = graph.Create(
-                {
-                    .name   = std::pmr::string(std::format("ToonMaterialData-{}", draw_records.size())),
-                    .size   = utils::align(material_data.GetDataSize(), gfx::GPUBuffer::GetStorageViewRequirements(graph.GetDevice()).size_alignment),
-                    .usages = gfx::GPUBufferUsageFlags::StorageRead | gfx::GPUBufferUsageFlags::MapWrite,
-                });
+            const auto& src_data = material_pass->material_data;
+            std::size_t material_offset       = 0;
+            std::size_t material_aligned_size = 0;
+            bool        reused_slice          = false;
+            auto&       mat_slices            = packed_by_material[sub_mesh.material.get()];
+            for (const auto& slice : mat_slices) {
+                if (slice.data.GetDataSize() == src_data.GetDataSize() &&
+                    (src_data.Empty() || std::memcmp(slice.data.GetData(), src_data.GetData(), src_data.GetDataSize()) == 0)) {
+                    material_offset       = slice.offset;
+                    material_aligned_size = slice.aligned_size;
+                    reused_slice          = true;
+                    break;
+                }
+            }
+            if (!reused_slice) {
+                material_aligned_size = utils::align(std::max<std::size_t>(1, src_data.GetDataSize()), storage_req.size_alignment);
+                material_offset       = utils::align(packed_material_bytes, storage_req.offset_alignment);
+                packed_material_bytes = material_offset + material_aligned_size;
+                mat_slices.push_back({.offset = material_offset, .aligned_size = material_aligned_size, .data = src_data});
+            }
 
             draw_records.emplace_back(ToonDrawRecord{
-                .sub_mesh             = sub_mesh,
-                .material             = sub_mesh.material,
-                .material_data        = std::move(material_data),
-                .material_data_handle = material_data_handle,
-                .pipeline             = std::move(material_pipeline),
-                .instance_index       = instance_index,
+                .sub_mesh              = sub_mesh,
+                .material              = sub_mesh.material,
+                .material_data         = reused_slice ? core::Buffer{} : src_data,
+                .material_offset       = material_offset,
+                .material_aligned_size = material_aligned_size,
+                .pipeline              = std::move(material_pipeline),
+                .instance_index        = batch.first_instance,
+                .instance_count        = batch.instance_count,
             });
             auto& record = draw_records.back();
-            // Keep the exact externally allocated views whose handles were packed
-            // into material_data, and declare their shader access to RenderGraph.
             const auto parameters = record.material->GetParameters();
             for (const auto& binding : material_pass->bindings) {
                 const auto  parameter = std::ranges::find(parameters, binding.name, &asset::MaterialParameter::name);
@@ -425,7 +557,7 @@ auto ToonRenderer::BuildPass(rg::RenderGraph& graph, const RenderRequest& reques
                     record.vertex_buffers.emplace_back(vertex_attr.binding, skin_streams[mesh_attr]);
                     continue;
                 }
-                auto       attr      = item.mesh->vertices->GetAttributeData(mesh_attr);
+                auto attr = item.mesh->vertices->GetAttributeData(mesh_attr);
                 if (item.deformed_vertices) {
                     if (auto deformed = item.deformed_vertices->GetAttributeData(mesh_attr)) attr = deformed;
                 }
@@ -436,14 +568,19 @@ auto ToonRenderer::BuildPass(rg::RenderGraph& graph, const RenderRequest& reques
             record.indices      = graph.Import(item.mesh->indices->GetGPUData());
             record.index_format = item.mesh->indices->Type() == asset::IndexType::UINT16 ? gfx::Format::R16_UINT : gfx::Format::R32_UINT;
         }
-        ++instance_index;
     }
+
+    auto packed_material_data = graph.Create({
+        .name   = "ToonMaterialDataPacked",
+        .size   = utils::align(std::max<std::size_t>(4, packed_material_bytes), storage_req.size_alignment),
+        .usages = gfx::GPUBufferUsageFlags::StorageRead | gfx::GPUBufferUsageFlags::MapWrite,
+    });
 
     auto                  sampler = graph.Import(m_Sampler);
     rg::RenderPassBuilder builder(graph);
-    builder.SetName(std::format("{}-{}", contract, graph.GetFrameIndex()));
-    builder.SetRenderTarget(color, clear);
-    builder.SetDepthStencil(depth, clear);
+    builder.SetName(std::format("ToonPass-{}", graph.GetFrameIndex()));
+    builder.SetRenderTarget(color, true);
+    builder.SetDepthStencil(depth, true);
     const auto frame_constant_access = builder.Read(
         frame_constant,
         {
@@ -465,14 +602,27 @@ auto ToonRenderer::BuildPass(rg::RenderGraph& graph, const RenderRequest& reques
         {
             .offset        = 0,
             .element_size  = sizeof(ToonBindlessInfo),
-            .element_count = draw_count,
+            .element_count = draw_records.size(),
         },
         gfx::PipelineStage::All);
     builder.AddSampler(sampler);
 
+    std::pmr::unordered_map<std::size_t, rg::GPUBufferEdgeHandle> material_slice_edges;
+    material_slice_edges.reserve(packed_by_material.size() * 2 + 1);
     for (auto& record : draw_records) {
         ZoneScopedNS("Toon.DeclareDrawAccess", 0);
-        record.material_access = builder.Read(record.material_data_handle);
+        if (const auto it = material_slice_edges.find(record.material_offset); it != material_slice_edges.end()) {
+            record.material_access = it->second;
+        } else {
+            record.material_access = builder.Read(
+                packed_material_data,
+                {
+                    .offset        = record.material_offset,
+                    .element_size  = record.material_aligned_size,
+                    .element_count = 1,
+                });
+            material_slice_edges.emplace(record.material_offset, record.material_access);
+        }
         for (const auto& view : record.texture_views)
             builder.Read(view, gfx::PipelineStage::VertexShader | gfx::PipelineStage::PixelShader);
         for (const auto [_, vertex_buffer] : record.vertex_buffers) {
@@ -493,6 +643,25 @@ auto ToonRenderer::BuildPass(rg::RenderGraph& graph, const RenderRequest& reques
             instance_constants[i] = {.model = transforms[i], .normal_matrix = math::transpose(math::inverse(transforms[i]))};
         }
 
+        if (!records.empty()) {
+            auto& material_buf = pass.Resolve(packed_material_data);
+            if (auto* ptr = material_buf.Map()) {
+                for (const auto& record : records) {
+                    if (!record.material_data.Empty()) {
+                        std::memcpy(ptr + record.material_offset, record.material_data.GetData(), record.material_data.GetDataSize());
+                    }
+                }
+                material_buf.UnMap();
+            }
+        }
+
+        const auto frame_handle    = pass.Resolve(frame_constant_access).GetBindlessHandle();
+        const auto instance_handle = pass.Resolve(instance_constant_access).GetBindlessHandle();
+        const auto instance_stride = static_cast<std::uint32_t>(pass.Resolve(instance_constant_access).GetDesc().element_stride);
+        const auto sampler_handle  = pass.Resolve(sampler).GetBindlessHandle();
+        const auto bindless_handle = pass.Resolve(bindless_info_access).GetBindlessHandle();
+        const auto bindless_stride = static_cast<std::uint32_t>(pass.Resolve(bindless_info_access).GetDesc().element_stride);
+
         auto        bindless_infos = pass.Resolve(bindless_info_access).GetMappedSpan<ToonBindlessInfo>();
         auto&       cmd            = pass.GetCmd();
         const auto& target         = pass.Resolve(color);
@@ -508,35 +677,46 @@ auto ToonRenderer::BuildPass(rg::RenderGraph& graph, const RenderRequest& reques
             .width  = target.GetDesc().width,
             .height = target.GetDesc().height,
         });
+        const gfx::RenderPipeline* last_pipeline = nullptr;
+        const gfx::GPUBuffer*      last_indices  = nullptr;
+        gfx::Format                last_idx_fmt  = gfx::Format::UNKNOWN;
+        std::array<const gfx::GPUBuffer*, 8> last_vbs{};
         for (std::size_t i = 0; i < records.size(); ++i) {
-            const auto& record               = records[i];
-            auto&       material_data_buffer = pass.Resolve(record.material_data_handle);
-            UploadMaterialData(
-                record.material_data,
-                material_data_buffer);
+            const auto& record = records[i];
 
-            auto& bindless = bindless_infos[i];
-            bindless       = {
-                .frame_constant    = pass.Resolve(frame_constant_access).GetBindlessHandle(),
-                .instance_constant = pass.Resolve(instance_constant_access).GetBindlessHandle(),
+            bindless_infos[i] = {
+                .frame_constant    = frame_handle,
+                .instance_constant = instance_handle,
                 .instance_index    = static_cast<std::uint32_t>(record.instance_index),
-                .instance_stride   = static_cast<std::uint32_t>(pass.Resolve(instance_constant_access).GetDesc().element_stride),
+                .instance_stride   = instance_stride,
                 .material_data     = pass.Resolve(record.material_access).GetBindlessHandle(),
-                .sampler           = pass.Resolve(sampler).GetBindlessHandle(),
+                .sampler           = sampler_handle,
             };
 
             cmd.PushBindlessMetaInfo({
-                .handle        = pass.Resolve(bindless_info_access).GetBindlessHandle(),
+                .handle        = bindless_handle,
                 .record_index  = static_cast<std::uint32_t>(i),
-                .record_stride = static_cast<std::uint32_t>(pass.Resolve(bindless_info_access).GetDesc().element_stride),
+                .record_stride = bindless_stride,
             });
 
-            cmd.SetPipeline(*record.pipeline);
-            for (const auto [binding, vertex_buffer] : record.vertex_buffers) {
-                cmd.SetVertexBuffers(binding, {{pass.Resolve(vertex_buffer)}}, {{0}});
+            if (last_pipeline != record.pipeline.get()) {
+                cmd.SetPipeline(*record.pipeline);
+                last_pipeline = record.pipeline.get();
             }
-            cmd.SetIndexBuffer(pass.Resolve(record.indices), 0, record.index_format);
-            cmd.DrawIndexed(record.sub_mesh.index_count, 1, record.sub_mesh.index_offset, record.sub_mesh.vertex_offset);
+            for (const auto [binding, vertex_buffer] : record.vertex_buffers) {
+                const auto& vb = pass.Resolve(vertex_buffer);
+                if (binding >= last_vbs.size() || last_vbs[binding] != &vb) {
+                    cmd.SetVertexBuffers(binding, {{vb}}, {{0}});
+                    if (binding < last_vbs.size()) last_vbs[binding] = &vb;
+                }
+            }
+            const auto& ib = pass.Resolve(record.indices);
+            if (last_indices != &ib || last_idx_fmt != record.index_format) {
+                cmd.SetIndexBuffer(ib, 0, record.index_format);
+                last_indices = &ib;
+                last_idx_fmt = record.index_format;
+            }
+            cmd.DrawIndexed(record.sub_mesh.index_count, record.instance_count, record.sub_mesh.index_offset, record.sub_mesh.vertex_offset);
         }
     });
     builder.Finish();
@@ -546,16 +726,16 @@ auto ToonRenderer::BuildPass(rg::RenderGraph& graph, const RenderRequest& reques
 
 auto ToonRenderer::Resolve(rg::RenderGraph& graph, const RenderResult& source, rg::TextureHandle target) -> RenderResult {
     if (!m_ResolvePipeline) {
+        if (m_Device.device_type != gfx::Device::Type::Mock && m_LoadContext.shader_compiler.HasLiveCompiler())
+            ValidateResolveShaderLayout(*m_LoadContext.shader_compiler.LoadProgram({.modules = {{.name = "toon_resolve", .path = "engine://shaders/render/toon_resolve.slang"}}}, m_Device.device_type == gfx::Device::Type::DX12 ? gfx::ShaderTarget::DXIL : m_Device.device_type == gfx::Device::Type::Metal ? gfx::ShaderTarget::Metal
+                                                                                                                                                                                                                                                         : gfx::ShaderTarget::SPIRV));
         std::pmr::vector<std::shared_ptr<gfx::Shader>> shaders;
         for (const auto type : {gfx::ShaderType::Vertex, gfx::ShaderType::Pixel}) {
-            shaders.emplace_back(gfx::Shader::Create(m_Device, m_LoadContext.shader_compiler, {.name = "ToonResolve", .type = type, .entry = type == gfx::ShaderType::Vertex ? "VSMain" : "PSMain", .program = {.modules = {{.name = "toon_resolve"}}}}));
+            shaders.emplace_back(gfx::Shader::Create(m_Device, m_LoadContext.shader_compiler, {.name = "ToonResolve", .type = type, .entry = type == gfx::ShaderType::Vertex ? "VSMain" : "PSMain", .program = {.modules = {{.name = "toon_resolve", .path = "engine://shaders/render/toon_resolve.slang"}}}}));
         }
         m_ResolvePipeline = gfx::RenderPipeline::Create(m_Device, m_LoadContext.bindings,
                                                         {.name = "ToonResolve", .rasterization_state = {.cull_mode = gfx::CullMode::None}, .depth_stencil_state = {.depth_test_enable = true, .depth_write_enable = true, .depth_compare_op = gfx::CompareOp::Always}, .render_format = gfx::Format::R8G8B8A8_UNORM, .depth_stencil_format = gfx::Format::D32_FLOAT}, shaders);
     }
-    struct ResolveBindings {
-        gfx::BindlessHandle color, depth;
-    };
     const auto            depth  = CreateDepthTarget(graph, graph.GetResourceDesc(target));
     const auto            buffer = graph.Create({.name   = "ToonResolveBindings",
                                                  .size   = utils::align(sizeof(ResolveBindings), gfx::GPUBuffer::GetStorageViewRequirements(m_Device).size_alignment),

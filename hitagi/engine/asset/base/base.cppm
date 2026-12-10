@@ -1,5 +1,6 @@
 export module asset.base;
 export import :cooked_format;
+export import :extension_data;
 export import :resource;
 export import :image_codec;
 export import :texture;
@@ -10,8 +11,11 @@ export import :light;
 export import :transform;
 export import :animation;
 export import :pose;
+export import :motion;
 export import :skin;
 export import :scene;
+export import :extension;
+export import :instantiate;
 export import :service;
 export import :shader;
 export import :pipeline;

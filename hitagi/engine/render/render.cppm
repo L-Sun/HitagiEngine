@@ -1,4 +1,6 @@
 export module render;
+export import :shadow;
+export import :postprocess;
 export import :execution;
 export import :deferred_types;
 export import :deferred_gbuffer;
@@ -7,6 +9,7 @@ export import :deferred_gbuffer_debug;
 export import :deferred_renderer;
 export import :pbr_renderer;
 export import :scene;
+export import :dynamic_geometry;
 export import :skinning;
 export import :toon_renderer;
 export import :plugin;

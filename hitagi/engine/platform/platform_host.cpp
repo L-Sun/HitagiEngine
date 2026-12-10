@@ -47,6 +47,8 @@ public:
     virtual ~PlatformHost() = default;
 
     static auto Create(PlatformConfig config = {}) -> std::unique_ptr<PlatformHost>;
+    static void SetAndroidApp(void* native_app) noexcept;
+    static auto GetAndroidApp() noexcept -> void*;
 
     virtual void PollEvents();
     // A native modal move/resize loop may request a frame on the same thread.
@@ -57,9 +59,27 @@ public:
     // Zero ends the focused text-edit session. Platform implementations cancel
     // any outstanding composition before changing its owner.
     virtual void SetTextInputSession(std::uint64_t session) { m_Input->SetTextInputSession(session); }
-    virtual void SetWindowTitle(std::string_view name)                   = 0;
-    virtual void SetCursor(Cursor cursor)                                = 0;
-    virtual void SetMousePosition(const math::vec2u& position)           = 0;
+    // Keep platform IME shadow text/selection synchronized (UTF-8 text & byte offsets) so mobile
+    // IMEs (spacebar swipe, setSelection, cursor arrows) stay accurate with in-app edits & taps.
+    virtual void SyncTextInputState(std::string_view text, std::size_t cursor_utf8, std::size_t anchor_utf8,
+                                    bool composing, std::size_t composing_start_utf8, std::size_t composing_end_utf8) {
+        (void)text;
+        (void)cursor_utf8;
+        (void)anchor_utf8;
+        (void)composing;
+        (void)composing_start_utf8;
+        (void)composing_end_utf8;
+    }
+    virtual auto GetSoftKeyboardHeightPx() const noexcept -> std::uint32_t { return 0; }
+    virtual void SetWindowTitle(std::string_view name) = 0;
+    virtual void SetCursor(Cursor cursor)                      = 0;
+    virtual void SetMousePosition(const math::vec2u& position) = 0;
+    // Requests relative movement while focused; focus loss releases the cursor
+    // and discards pending deltas. Focus return restores the requested mode.
+    // UI/menus must explicitly disable it. No desktop cursor warping is used.
+    virtual void SetRelativeMouseMode(bool enabled)                      = 0;
+    virtual bool IsRelativeMouseMode() const                             = 0;
+    virtual bool HasInputFocus() const                                   = 0;
     virtual void ResizeWindow(std::uint32_t width, std::uint32_t height) = 0;
 
     virtual auto GetWindow() const -> utils::Window    = 0;
@@ -94,6 +114,14 @@ private:
 }  // namespace hitagi::platform
 
 namespace hitagi::platform {
+
+namespace detail {
+inline void* g_AndroidApp = nullptr;
+}
+
+void PlatformHost::SetAndroidApp(void* native_app) noexcept { detail::g_AndroidApp = native_app; }
+auto PlatformHost::GetAndroidApp() noexcept -> void* { return detail::g_AndroidApp; }
+
 PlatformHost::PlatformHost(PlatformConfig config)
     : m_Config(std::move(config)),
       m_Input(std::make_unique<hid::InputState>()),

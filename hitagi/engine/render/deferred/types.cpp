@@ -471,7 +471,8 @@ struct RenderDrawState : RenderGeometry {
 
 namespace hitagi::render::deferred {
 auto LoadShaderSource(core::IOService& file_io, std::filesystem::path path) -> ShaderSource {
-    std::pmr::string code(file_io.SyncOpenAndReadBinary(path).Str());
-    return {.path = std::move(path), .code = std::move(code)};
+    auto             resolved = file_io.ResolvePath(path);
+    std::pmr::string code(file_io.SyncOpenAndReadBinary(resolved).Str());
+    return {.path = std::move(resolved), .code = std::move(code)};
 }
 }  // namespace hitagi::render::deferred

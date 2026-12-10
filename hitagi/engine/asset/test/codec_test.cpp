@@ -22,7 +22,7 @@ protected:
 
 TEST_F(ImageDecoderTest, Jpeg) {
     auto decoder = std::make_shared<JpegDecoder>();
-    auto image   = decoder->Decode(file_io.SyncOpenAndReadBinary("assets/test/test.jpg"));
+    auto image   = decoder->Decode(file_io.SyncOpenAndReadBinary("tests/fixtures/test.jpg"));
 
     ASSERT_TRUE(image);
     EXPECT_EQ(image->Width(), 278);
@@ -31,7 +31,7 @@ TEST_F(ImageDecoderTest, Jpeg) {
 
 TEST_F(ImageDecoderTest, Tga) {
     auto decoder = std::make_shared<TgaDecoder>();
-    auto image   = decoder->Decode(file_io.SyncOpenAndReadBinary("assets/test/test.tga"));
+    auto image   = decoder->Decode(file_io.SyncOpenAndReadBinary("tests/fixtures/test.tga"));
     ASSERT_TRUE(image);
     EXPECT_EQ(image->Width(), 278);
     EXPECT_EQ(image->Height(), 152);
@@ -39,7 +39,7 @@ TEST_F(ImageDecoderTest, Tga) {
 
 TEST_F(ImageDecoderTest, Png) {
     auto decoder = std::make_shared<PngDecoder>();
-    auto image   = decoder->Decode(file_io.SyncOpenAndReadBinary("assets/test/test.png"));
+    auto image   = decoder->Decode(file_io.SyncOpenAndReadBinary("tests/fixtures/test.png"));
     ASSERT_TRUE(image);
     EXPECT_EQ(image->Width(), 278);
     EXPECT_EQ(image->Height(), 152);
@@ -47,7 +47,7 @@ TEST_F(ImageDecoderTest, Png) {
 
 TEST_F(ImageDecoderTest, Bmp) {
     auto decoder = std::make_shared<BmpDecoder>();
-    auto image   = decoder->Decode(file_io.SyncOpenAndReadBinary("assets/test/test.bmp"));
+    auto image   = decoder->Decode(file_io.SyncOpenAndReadBinary("tests/fixtures/test.bmp"));
     ASSERT_TRUE(image);
     EXPECT_EQ(image->Width(), 278);
     EXPECT_EQ(image->Height(), 152);
@@ -59,7 +59,7 @@ TEST_F(ImageEncoderTest, PngRoundTrip) {
     auto decoder = std::make_shared<PngDecoder>();
     auto encoder = std::make_shared<PngEncoder>();
 
-    auto original = decoder->Decode(file_io.SyncOpenAndReadBinary("assets/test/test.png"));
+    auto original = decoder->Decode(file_io.SyncOpenAndReadBinary("tests/fixtures/test.png"));
     ASSERT_TRUE(original);
 
     auto encoded = encoder->Encode(*original);
@@ -76,11 +76,11 @@ protected:
     // Declaration order matters: the manager holds references to both services.
     IOService    file_io;
     JobSystem    job_system;
-    AssetService assets{file_io, job_system, "assets"};
+    AssetService assets{file_io, job_system, "tests/fixtures"};
 };
 
 TEST_F(AssetManagerTest, AsyncTextureImportUsesJobSystem) {
-    auto job     = assets.ImportTextureAsync("assets/test/test.png");
+    auto job     = assets.ImportTextureAsync("tests/fixtures/test.png");
     auto texture = job.Get();
 
     ASSERT_TRUE(texture);
@@ -92,7 +92,7 @@ TEST_F(AssetManagerTest, AsyncTextureImportCanBeCanceledBeforeStart) {
     AssetService::AssetLoadToken token;
     token.RequestCancel();
 
-    auto job = assets.ImportTextureAsync("assets/test/test.png", token);
+    auto job = assets.ImportTextureAsync("tests/fixtures/test.png", token);
 
     EXPECT_TRUE(job.IsCancellationRequested());
     EXPECT_EQ(job.Get(), nullptr);

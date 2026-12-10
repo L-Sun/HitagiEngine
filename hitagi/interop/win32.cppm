@@ -9,18 +9,31 @@ module;
 export module interop.win32;
 
 namespace hitagi::interop {
-inline constexpr auto wm_ime_startcomposition = WM_IME_STARTCOMPOSITION;
-inline constexpr auto wm_ime_composition = WM_IME_COMPOSITION;
-inline constexpr auto wm_ime_endcomposition = WM_IME_ENDCOMPOSITION;
-inline constexpr auto wm_ime_setcontext = WM_IME_SETCONTEXT;
-inline constexpr auto gcs_compstr = GCS_COMPSTR;
-inline constexpr auto gcs_resultstr = GCS_RESULTSTR;
-inline constexpr auto gcs_cursorpos = GCS_CURSORPOS;
-inline constexpr auto gcs_compattr = GCS_COMPATTR;
-inline constexpr auto gcs_compclause = GCS_COMPCLAUSE;
+inline constexpr auto wm_input                    = WM_INPUT;
+inline constexpr auto wm_setfocus                 = WM_SETFOCUS;
+inline constexpr auto wm_setcursor                = WM_SETCURSOR;
+inline constexpr auto rid_input                   = RID_INPUT;
+inline constexpr auto rim_typemouse               = RIM_TYPEMOUSE;
+inline constexpr auto ridev_remove                = RIDEV_REMOVE;
+inline constexpr auto mouse_move_absolute         = MOUSE_MOVE_ABSOLUTE;
+inline constexpr auto mouse_virtual_desktop       = MOUSE_VIRTUAL_DESKTOP;
+inline constexpr auto sm_cxscreen                 = SM_CXSCREEN;
+inline constexpr auto sm_cyscreen                 = SM_CYSCREEN;
+inline constexpr auto sm_cxvirtualscreen          = SM_CXVIRTUALSCREEN;
+inline constexpr auto sm_cyvirtualscreen          = SM_CYVIRTUALSCREEN;
+inline constexpr auto wm_ime_startcomposition     = WM_IME_STARTCOMPOSITION;
+inline constexpr auto wm_ime_composition          = WM_IME_COMPOSITION;
+inline constexpr auto wm_ime_endcomposition       = WM_IME_ENDCOMPOSITION;
+inline constexpr auto wm_ime_setcontext           = WM_IME_SETCONTEXT;
+inline constexpr auto gcs_compstr                 = GCS_COMPSTR;
+inline constexpr auto gcs_resultstr               = GCS_RESULTSTR;
+inline constexpr auto gcs_cursorpos               = GCS_CURSORPOS;
+inline constexpr auto gcs_compattr                = GCS_COMPATTR;
+inline constexpr auto gcs_compclause              = GCS_COMPCLAUSE;
 inline constexpr auto isc_showuicompositionwindow = ISC_SHOWUICOMPOSITIONWINDOW;
-inline constexpr auto ni_compositionstr = NI_COMPOSITIONSTR;
-inline constexpr auto cps_cancel = CPS_CANCEL;
+inline constexpr auto ni_compositionstr           = NI_COMPOSITIONSTR;
+inline constexpr auto cps_cancel                  = CPS_CANCEL;
+inline constexpr auto iace_default                = IACE_DEFAULT;
 
 inline constexpr auto max_path            = MAX_PATH;
 inline constexpr auto cfs_candidatepos    = CFS_CANDIDATEPOS;
@@ -103,12 +116,12 @@ inline constexpr auto infinite            = INFINITE;
 inline constexpr auto drive_removable     = DRIVE_REMOVABLE;
 inline constexpr auto drive_fixed         = DRIVE_FIXED;
 inline constexpr auto drive_remote        = DRIVE_REMOTE;
-export inline int   get_x_lparam(LPARAM value) { return GET_X_LPARAM(value); }
-export inline int   get_y_lparam(LPARAM value) { return GET_Y_LPARAM(value); }
-export inline short get_wheel_delta_wparam(WPARAM value) { return GET_WHEEL_DELTA_WPARAM(value); }
-export inline WORD  hiword(DWORD_PTR value) { return HIWORD(value); }
-export inline WORD  loword(DWORD_PTR value) { return LOWORD(value); }
-export inline void  zero_memory(void* pointer, SIZE_T size) { ZeroMemory(pointer, size); }
+export inline int     get_x_lparam(LPARAM value) { return GET_X_LPARAM(value); }
+export inline int     get_y_lparam(LPARAM value) { return GET_Y_LPARAM(value); }
+export inline short   get_wheel_delta_wparam(WPARAM value) { return GET_WHEEL_DELTA_WPARAM(value); }
+export inline WORD    hiword(DWORD_PTR value) { return HIWORD(value); }
+export inline WORD    loword(DWORD_PTR value) { return LOWORD(value); }
+export inline void    zero_memory(void* pointer, SIZE_T size) { ZeroMemory(pointer, size); }
 }  // namespace hitagi::interop
 #undef CFS_CANDIDATEPOS
 #undef CFS_FORCE_POSITION
@@ -203,32 +216,69 @@ export inline void  zero_memory(void* pointer, SIZE_T size) { ZeroMemory(pointer
 #undef ISC_SHOWUICOMPOSITIONWINDOW
 #undef NI_COMPOSITIONSTR
 #undef CPS_CANCEL
+#undef IACE_DEFAULT
 
 #undef MAX_PATH
 
+#undef WM_INPUT
+#undef WM_SETFOCUS
+#undef WM_SETCURSOR
+#undef RID_INPUT
+#undef RIM_TYPEMOUSE
+#undef RIDEV_REMOVE
+#undef MOUSE_MOVE_ABSOLUTE
+#undef MOUSE_VIRTUAL_DESKTOP
+#undef SM_CXSCREEN
+#undef SM_CYSCREEN
+#undef SM_CXVIRTUALSCREEN
+#undef SM_CYVIRTUALSCREEN
 export {
+    inline constexpr auto WM_INPUT              = hitagi::interop::wm_input;
+    inline constexpr auto WM_SETFOCUS           = hitagi::interop::wm_setfocus;
+    inline constexpr auto WM_SETCURSOR          = hitagi::interop::wm_setcursor;
+    inline constexpr auto RID_INPUT             = hitagi::interop::rid_input;
+    inline constexpr auto RIM_TYPEMOUSE         = hitagi::interop::rim_typemouse;
+    inline constexpr auto RIDEV_REMOVE          = hitagi::interop::ridev_remove;
+    inline constexpr auto MOUSE_MOVE_ABSOLUTE   = hitagi::interop::mouse_move_absolute;
+    inline constexpr auto MOUSE_VIRTUAL_DESKTOP = hitagi::interop::mouse_virtual_desktop;
+    inline constexpr auto SM_CXSCREEN           = hitagi::interop::sm_cxscreen;
+    inline constexpr auto SM_CYSCREEN           = hitagi::interop::sm_cyscreen;
+    inline constexpr auto SM_CXVIRTUALSCREEN    = hitagi::interop::sm_cxvirtualscreen;
+    inline constexpr auto SM_CYVIRTUALSCREEN    = hitagi::interop::sm_cyvirtualscreen;
+    using ::DestroyWindow;
+    using ::GetFocus;
+    using ::GetForegroundWindow;
+    using ::GetRawInputData;
+    using ::GetSystemMetrics;
+    using ::HRAWINPUT;
+    using ::RAWINPUT;
+    using ::RAWINPUTDEVICE;
+    using ::RAWINPUTHEADER;
+    using ::RegisterRawInputDevices;
     inline constexpr auto WM_ERASEBKGND = hitagi::interop::wm_erasebkgnd;
-    using ::CreateCompatibleDC;
     using ::CreateCompatibleBitmap;
+    using ::CreateCompatibleDC;
     using ::DeleteDC;
     using ::DeleteObject;
-    using ::SelectObject;
     using ::GetDC;
-    using ::ReleaseDC;
     using ::GetPixel;
+    using ::ReleaseDC;
+    using ::SelectObject;
     using ::SetPixel;
-    inline constexpr auto WM_IME_STARTCOMPOSITION = hitagi::interop::wm_ime_startcomposition;
-    inline constexpr auto WM_IME_COMPOSITION = hitagi::interop::wm_ime_composition;
-    inline constexpr auto WM_IME_ENDCOMPOSITION = hitagi::interop::wm_ime_endcomposition;
-    inline constexpr auto WM_IME_SETCONTEXT = hitagi::interop::wm_ime_setcontext;
-    inline constexpr auto GCS_COMPSTR = hitagi::interop::gcs_compstr;
-    inline constexpr auto GCS_RESULTSTR = hitagi::interop::gcs_resultstr;
-    inline constexpr auto GCS_CURSORPOS = hitagi::interop::gcs_cursorpos;
-    inline constexpr auto GCS_COMPATTR = hitagi::interop::gcs_compattr;
-    inline constexpr auto GCS_COMPCLAUSE = hitagi::interop::gcs_compclause;
+    inline constexpr auto WM_IME_STARTCOMPOSITION     = hitagi::interop::wm_ime_startcomposition;
+    inline constexpr auto WM_IME_COMPOSITION          = hitagi::interop::wm_ime_composition;
+    inline constexpr auto WM_IME_ENDCOMPOSITION       = hitagi::interop::wm_ime_endcomposition;
+    inline constexpr auto WM_IME_SETCONTEXT           = hitagi::interop::wm_ime_setcontext;
+    inline constexpr auto GCS_COMPSTR                 = hitagi::interop::gcs_compstr;
+    inline constexpr auto GCS_RESULTSTR               = hitagi::interop::gcs_resultstr;
+    inline constexpr auto GCS_CURSORPOS               = hitagi::interop::gcs_cursorpos;
+    inline constexpr auto GCS_COMPATTR                = hitagi::interop::gcs_compattr;
+    inline constexpr auto GCS_COMPCLAUSE              = hitagi::interop::gcs_compclause;
     inline constexpr auto ISC_SHOWUICOMPOSITIONWINDOW = hitagi::interop::isc_showuicompositionwindow;
-    inline constexpr auto NI_COMPOSITIONSTR = hitagi::interop::ni_compositionstr;
-    inline constexpr auto CPS_CANCEL = hitagi::interop::cps_cancel;
+    inline constexpr auto NI_COMPOSITIONSTR           = hitagi::interop::ni_compositionstr;
+    inline constexpr auto CPS_CANCEL                  = hitagi::interop::cps_cancel;
+    inline constexpr auto IACE_DEFAULT                = hitagi::interop::iace_default;
+    using ::ImmAssociateContextEx;
     using ::ImmGetCompositionStringW;
     using ::ImmNotifyIME;
     inline constexpr auto MAX_PATH = hitagi::interop::max_path;
@@ -273,6 +323,7 @@ export {
     using ::INT;
     using ::IsWindow;
     using ::IsZoomed;
+    using ::KillTimer;
     using ::LoadCursorW;
     using ::LONG;
     using ::LONG_PTR;
@@ -292,14 +343,13 @@ export {
     using ::RECT;
     using ::RegisterClassExW;
     using ::ReleaseCapture;
+    using ::SendMessageW;
     using ::SetCapture;
     using ::SetCursor;
     using ::SetCursorPos;
     using ::SetLastError;
     using ::SetProcessDPIAware;
     using ::SetTimer;
-    using ::KillTimer;
-    using ::SendMessageW;
     using ::SetWindowLongPtrW;
     using ::SetWindowPos;
     using ::SetWindowTextW;

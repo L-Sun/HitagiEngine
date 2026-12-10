@@ -26,11 +26,11 @@ hitagi::core::Runtime runtime;
 hitagi::App app(runtime);
 app.AddPlugin(hitagi::DefaultPlugins{.runtime = runtime});
 auto& platform = app.GetWorld().GetResource<hitagi::platform::PlatformHost>();
-app.AddPlugin(hitagi::GuiPlugin{.platform = platform, .files = runtime.IO()});
+app.AddPlugin(hitagi::GuiPlugin{.platform = platform});
 app.Run();
 ```
 
-Resource lookup belongs at this assembly boundary. `GuiPlugin` receives a PlatformHost and IOService explicitly; `AssetPlugin` receives IOService and JobSystem. Their runtime objects retain these narrow dependencies. A plugin never retrieves another plugin object to use it as a service. Application-specific plugins follow the same pattern; see `USDViewerPlugin` and the viewer entry point.
+Resource lookup belongs at this assembly boundary. `GuiPlugin` receives a PlatformHost and optional ITextShaper explicitly; `AssetPlugin` receives IOService and JobSystem. Their runtime objects retain these narrow dependencies. A plugin never retrieves another plugin object to use it as a service. Application-specific plugins follow the same pattern; see `USDViewerPlugin` and the viewer entry point.
 
 `DefaultPlugins` installs Time, Platform (including Input), Graphics, Asset and Debug. GUI and Physics are optional. Render policy remains explicit: import `render`, install RenderPlugin followed by the desired pipeline plugins, or compose a graph explicitly. `PhysicsPlugin` installs PhysicsWorld; the consumer explicitly calls Step.
 
@@ -55,7 +55,7 @@ hitagi::App app(runtime, "AssetTool");
 app.AddPlugin(hitagi::UsdImportPlugin{.assets = assets, .jobs = runtime.Jobs()});
 auto& importer = app.GetWorld().GetResource<hitagi::SceneImportService>();
 hitagi::EditorCookContext document_sources;
-auto scene = importer.Import("assets/test/test.usda", {.cook_context = &document_sources});
+auto scene = importer.Import("tests/fixtures/test.usda", {.cook_context = &document_sources});
 ```
 
 `UsdImportPolicy` owns the configured material getter/processor callbacks and

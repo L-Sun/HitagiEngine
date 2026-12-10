@@ -9,6 +9,7 @@ import gfx;
 import math;
 import utils;
 import :resource;
+import :extension_data;
 import :texture;
 import :pipeline;
 import interop.spdlog;
@@ -169,12 +170,16 @@ public:
     template <MaterialParametric T>
     auto GetParameter(std::string_view name) const noexcept -> std::optional<T>;
 
+    auto GetCookedExtensions() noexcept -> CookedExtensionStore& { return m_CookedExtensions; }
+    auto GetCookedExtensions() const noexcept -> const CookedExtensionStore& { return m_CookedExtensions; }
+
 private:
     void InvalidatePassData() noexcept;
     auto GenerateMaterialData(const MaterialPass& pass) -> core::Buffer;
 
     MaterialParameters             m_Parameters;
     std::pmr::vector<MaterialPass> m_Passes;
+    CookedExtensionStore           m_CookedExtensions;
     // True while any texture parameter is still decoding asynchronously; Load()
     // keeps repacking material_data (with placeholder handles) until all settle.
     bool m_HasPendingTextures      = false;
@@ -221,7 +226,9 @@ auto Material::Clone(std::string_view name) const -> std::shared_ptr<Material> {
     std::pmr::vector<MaterialPass> passes;
     for (const auto& pass : m_Passes)
         passes.push_back({.pass_contract = pass.pass_contract, .pipeline = pass.pipeline, .bindings = pass.bindings});
-    return std::make_shared<Material>(m_Parameters, std::move(passes), name);
+    auto cloned = std::make_shared<Material>(m_Parameters, std::move(passes), name);
+    cloned->m_CookedExtensions = m_CookedExtensions.Clone();
+    return cloned;
 }
 
 auto Material::FindPass(std::string_view pass_contract) const noexcept -> const MaterialPass* {
@@ -235,11 +242,19 @@ auto Material::ValidateBindings() const -> std::pmr::vector<std::pmr::string> {
         for (const MaterialBinding& binding : pass.bindings) {
             const auto parameter = std::ranges::find(m_Parameters, binding.name, &MaterialParameter::name);
             if (parameter == m_Parameters.end() || parameter->value.index() != binding.default_value.index()) {
-                errors.emplace_back(std::format(
-                    "Material '{}', pass '{}', binding '{}': expected {}, got {}; contract default will be used at runtime",
-                    GetName(), pass.pass_contract, binding.name,
-                    MaterialParameterTypeName(binding.default_value),
-                    parameter == m_Parameters.end() ? "missing parameter" : MaterialParameterTypeName(parameter->value)));
+                std::pmr::string msg;
+                msg += "Material '";
+                msg += GetName();
+                msg += "', pass '";
+                msg += pass.pass_contract;
+                msg += "', binding '";
+                msg += binding.name;
+                msg += "': expected ";
+                msg += MaterialParameterTypeName(binding.default_value);
+                msg += ", got ";
+                msg += (parameter == m_Parameters.end() ? std::string_view("missing parameter") : MaterialParameterTypeName(parameter->value));
+                msg += "; contract default will be used at runtime";
+                errors.emplace_back(std::move(msg));
             }
         }
     }

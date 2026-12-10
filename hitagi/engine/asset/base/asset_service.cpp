@@ -11,9 +11,29 @@ import :mesh;
 import :camera;
 import :light;
 import :scene;
+import :motion;
+import :extension;
 import :cooked_binary;
 
 namespace hitagi::asset {
+
+auto AssetService::LoadCookedMotion(std::span<const std::byte> data, const std::filesystem::path& asset_root_path) -> std::shared_ptr<MotionDefinition> {
+    auto motion = ParseCookedMotion(
+        data,
+        asset_root_path.empty() ? m_AssetRootPath : asset_root_path,
+        [this](const std::filesystem::path& path, std::string_view name) { return AcquireTexture(path, name); },
+        &m_Extensions);
+    RegisterResource(motion);
+    return motion;
+}
+
+void AssetService::RegisterCookedExtension(CookedExtensionCodec codec) {
+    m_Extensions.Register(std::move(codec));
+}
+
+void AssetService::UnregisterCookedExtension(std::string_view type_id) {
+    m_Extensions.Unregister(type_id);
+}
 
 AssetService::AssetLoadToken::AssetLoadToken()
     : m_CancelRequested(std::make_shared<std::atomic_bool>(false)) {}
@@ -44,20 +64,22 @@ auto AssetService::ImportScene(const std::filesystem::path& path, const std::fil
 }
 
 auto AssetService::ImportTexture(const std::filesystem::path& path) -> std::shared_ptr<Texture> {
-    const auto codec = create_image_codec_for(path.extension());
+    const auto resolved = m_FileIO.ResolvePath(path);
+    const auto codec    = create_image_codec_for(resolved.extension());
     if (!codec) {
-        throw std::runtime_error(std::format("Unsupported image format: {}", path.string()));
+        throw std::runtime_error(std::format("Unsupported image format: {}", resolved.string()));
     }
 
+    const auto key = resolved.lexically_normal();
     {
         std::scoped_lock lock(m_AssetsMutex);
-        if (const auto iter = m_Registry.textures_by_path.find(path.lexically_normal()); iter != m_Registry.textures_by_path.end()) {
+        if (const auto iter = m_Registry.textures_by_path.find(key); iter != m_Registry.textures_by_path.end()) {
             if (auto texture = iter->second.lock()) return texture;
         }
     }
 
-    auto image   = codec->DecodeImageData(m_FileIO.SyncOpenAndReadBinary(path));
-    auto texture = image ? std::make_shared<Texture>(std::move(image), path.string(), path) : nullptr;
+    auto image   = codec->DecodeImageData(m_FileIO.SyncOpenAndReadBinary(key));
+    auto texture = image ? std::make_shared<Texture>(std::move(image), key.string(), key) : nullptr;
     AddTexture(texture);
     return texture;
 }
@@ -70,7 +92,8 @@ auto AssetService::LoadCookedMaterial(std::span<const std::byte> data, const std
     auto material = ParseCookedMaterial(
         data,
         asset_root_path.empty() ? m_AssetRootPath : asset_root_path,
-        [this](const std::filesystem::path& path, std::string_view name) { return AcquireTexture(path, name); });
+        [this](const std::filesystem::path& path, std::string_view name) { return AcquireTexture(path, name); },
+        &m_Extensions);
     AddMaterial(material);
     return material;
 }
@@ -84,7 +107,8 @@ auto AssetService::LoadCookedScene(std::span<const std::byte> data, const std::f
         data,
         asset_root_path.empty() ? m_AssetRootPath : asset_root_path,
         m_JobSystem,
-        [this](const std::filesystem::path& path, std::string_view name) { return AcquireTexture(path, name); });
+        [this](const std::filesystem::path& path, std::string_view name) { return AcquireTexture(path, name); },
+        &m_Extensions);
     AddScene(scene);
     return scene;
 }
@@ -149,7 +173,7 @@ void AssetService::AddMaterial(std::shared_ptr<Material> material) {
 
 auto AssetService::AcquireTexture(const std::filesystem::path& path, std::string_view name) -> std::shared_ptr<Texture> {
     if (path.empty()) return nullptr;
-    const auto key = path.lexically_normal();
+    const auto key = m_FileIO.ResolvePath(path).lexically_normal();
 
     std::scoped_lock lock(m_AssetsMutex);
     if (const auto iter = m_Registry.textures_by_path.find(key); iter != m_Registry.textures_by_path.end()) {

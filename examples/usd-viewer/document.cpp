@@ -30,6 +30,9 @@ void USDViewer::OpenScene(const std::filesystem::path& path) {
         m_Playing           = true;
         m_LastAnimationTick = std::chrono::steady_clock::now();
         m_Selected = {};
+        m_Search.clear();
+        m_Collapsed.clear();
+        m_OpenPanel = false;
         SetGpuPalette(m_GpuPalette);
         RefreshSceneView();
         UpdateBounds();
@@ -40,6 +43,8 @@ void USDViewer::OpenScene(const std::filesystem::path& path) {
     } catch (const std::exception& error) {
         m_Error  = error.what();
         m_Status = "Open failed; current scene preserved";
+        m_OpenPanel = true;
+        m_OpenPath = path.generic_string();
     }
 }
 
@@ -84,6 +89,7 @@ void USDViewer::RefreshSceneView() {
 
 void USDViewer::UpdateVisibility() {
     ZoneScopedNS("Viewer.UpdateVisibility", 0);
+    if (!m_Scene) return;
     const auto visit = [&](auto&& self, ecs::Entity entity, bool parent_visible) -> void {
         auto& state = m_ViewStates[entity];
         state.visible = parent_visible && !state.hidden;

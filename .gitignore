@@ -1,8 +1,4 @@
 build
-assets/*
-!assets/shaders/
-!assets/fonts/
-!assets/test/
 hitagi.json
 
 .xmake
@@ -22,5 +18,5 @@ imgui.ini
 
 __pycache__/
 
-# Local scratch dependencies (not used by the XMake PocketJS package).
+# Local scratch dependencies.
 .local/

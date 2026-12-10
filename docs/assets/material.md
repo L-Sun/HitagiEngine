@@ -147,7 +147,7 @@ The shell stays a file module referenced by name, so cooked materials embed only
 
 ## Built-in PBR renderer
 
-`render::pbr` owns the PBR description, defaults, `PBRForward` contract, `PbrForwardPassTemplate()`, and `PbrRenderer`, under `hitagi/engine/render/pbr`. Its shell is `assets/shaders/pbr_forward.slang`: `Surface.base_color` is sRGB and `Surface.normal` is a tangent-space normal, transformed with a screen-space tangent frame. Its geometry is position, normal and UV; it provides no vertex color.
+`render::pbr` owns the PBR description, defaults, `PBRForward` contract, `PbrForwardPassTemplate()`, and `PbrRenderer`, under `hitagi/engine/render/pbr`. Its shell is `hitagi/engine/assets/shaders/render/pbr_forward.slang`: `Surface.base_color` is sRGB and `Surface.normal` is a tangent-space normal, transformed with a screen-space tangent frame. Its geometry is position, normal and UV; it provides no vertex color.
 
 `render::deferred` owns deferred rendering, routing rules, debug views, and lighting passes. Concrete renderers build passes through `Build(graph, request)` and copy frame data through `Capture(frame)`. RenderPlugin creates a child World, and pipeline plugins install renderer resources there. RenderContext retains window builders with SetFrame or queues offscreen compositions with Submit; it owns graph execution, SwapChain, resize handling and presentation. `App` does not select a renderer.
 

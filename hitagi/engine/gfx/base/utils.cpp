@@ -208,7 +208,7 @@ inline auto format_as(BarrierAccess access) noexcept {
 }
 
 inline auto format_as(TextureLayout layout) noexcept {
-    return magic_enum::enum_flags_name(layout);
+    return magic_enum::enum_name(layout);
 }
 
 }  // namespace hitagi::gfx

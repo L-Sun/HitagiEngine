@@ -7,7 +7,11 @@ export module gfx.vulkan:resource;
 #ifdef _WIN32
 import interop.win32;
 #endif
+#if defined(__ANDROID__)
+import interop.android;
+#else
 import interop.sdl;
+#endif
 import interop.fmt;
 import interop.magic_enum;
 import interop.spdlog;
@@ -38,6 +42,8 @@ struct VulkanBuffer final : public GPUBuffer {
     std::unique_ptr<vk::raii::Buffer> buffer;
     VmaAllocation                     allocation       = nullptr;
     std::uint64_t                     m_AllocationSize = 0;
+    std::byte*                        m_MappedPtr      = nullptr;
+    bool                              m_HostCoherent   = false;
 
     VmaAllocator                    m_Allocator;
     std::shared_ptr<spdlog::logger> m_Logger;
@@ -50,7 +56,7 @@ struct VulkanBufferView final : public GPUBufferView {
 };
 
 struct VulkanImage final : public Texture {
-    VulkanImage(const vk::raii::Device& device, const vk::AllocationCallbacks& callbacks, VmaAllocator allocator, const std::shared_ptr<spdlog::logger>& logger, TextureDesc desc, std::span<const std::byte> initial_data);
+    VulkanImage(const vk::raii::Device& device, const vk::AllocationCallbacks& callbacks, VmaAllocator allocator, const std::shared_ptr<spdlog::logger>& logger, TextureDesc desc, std::span<const std::byte> initial_data, bool host_image_copy = true);
     VulkanImage(const vk::raii::Device& device, const VulkanSwapChain& swap_chian, std::uint32_t index);
     VulkanImage(const VulkanImage&) = delete;
     VulkanImage(VulkanImage&&)      = default;
@@ -200,6 +206,9 @@ private:
 class VulkanDescriptorIndexing final {
 public:
     VulkanDescriptorIndexing(const vk::raii::Device& device, const vk::raii::PhysicalDevice& physical_device);
+    void BeginUpdates();
+    void EndUpdates();
+    void FlushPendingWrites() const;
     void Write(std::uint32_t index, const GPUBufferViewDesc& desc, std::uint64_t size);
     void Write(std::uint32_t index, const TextureView& view);
     void Write(std::uint32_t index, const Sampler& sampler);
@@ -220,6 +229,11 @@ private:
     std::unique_ptr<vk::raii::PipelineLayout>      m_PipelineLayout;
     std::unique_ptr<vk::raii::DescriptorPool>      m_DescriptorPool;
     std::unique_ptr<vk::raii::DescriptorSet>       m_DescriptorSet;
+    mutable std::mutex                             m_BatchMutex;
+    std::uint32_t                                  m_BatchDepth = 0;
+    mutable std::deque<vk::DescriptorBufferInfo>   m_PendingBufferInfos;
+    mutable std::deque<vk::DescriptorImageInfo>    m_PendingImageInfos;
+    mutable std::vector<vk::WriteDescriptorSet>    m_PendingWrites;
 };
 
 }  // namespace hitagi::gfx
@@ -287,6 +301,11 @@ VulkanBuffer::VulkanBuffer(const vk::raii::Device& device, const vk::AllocationC
             throw std::runtime_error(error_message);
         }
         m_AllocationSize = allocation_info.size;
+        if (utils::has_flag(m_Desc.usages, GPUBufferUsageFlags::MapRead) ||
+            utils::has_flag(m_Desc.usages, GPUBufferUsageFlags::MapWrite)) {
+            m_MappedPtr    = static_cast<std::byte*>(allocation_info.pMappedData);
+            m_HostCoherent = utils::has_flag(m_Desc.usages, GPUBufferUsageFlags::MapWrite);
+        }
         vmaBindBufferMemory(allocator, allocation, **buffer);
     }
 
@@ -354,25 +373,27 @@ auto VulkanBuffer::Map() -> std::byte* {
         throw std::runtime_error(error_message);
     }
 
-    std::byte* mapped_ptr = nullptr;
-    if (VK_SUCCESS != vmaMapMemory(m_Allocator,
-                                   allocation,
-                                   reinterpret_cast<void**>(&mapped_ptr))) {
-        const auto error_message = fmt::format(
-            "failed to map GPU buffer({})",
-            fmt::styled(GetName(), fmt::fg(fmt::color::green)));
-        logger->error(error_message);
-        throw std::runtime_error(error_message);
+    std::byte* mapped_ptr = m_MappedPtr;
+    if (!mapped_ptr) {
+        if (VK_SUCCESS != vmaMapMemory(m_Allocator,
+                                       allocation,
+                                       reinterpret_cast<void**>(&mapped_ptr))) {
+            const auto error_message = fmt::format(
+                "failed to map GPU buffer({})",
+                fmt::styled(GetName(), fmt::fg(fmt::color::green)));
+            logger->error(error_message);
+            throw std::runtime_error(error_message);
+        }
     }
 
-    if (utils::has_flag(m_Desc.usages, GPUBufferUsageFlags::MapRead)) {
+    if (utils::has_flag(m_Desc.usages, GPUBufferUsageFlags::MapRead) && !m_HostCoherent) {
         if (const auto result = vmaInvalidateAllocation(m_Allocator, allocation, 0, interop::whole_size);
             result != VK_SUCCESS) {
             const auto error_message = fmt::format(
                 "failed to invalidate GPU buffer({}) for host read",
                 fmt::styled(GetName(), fmt::fg(fmt::color::green)));
             logger->error(error_message);
-            vmaUnmapMemory(m_Allocator, allocation);
+            if (!m_MappedPtr) vmaUnmapMemory(m_Allocator, allocation);
             throw std::runtime_error(error_message);
         }
     }
@@ -394,7 +415,7 @@ void VulkanBuffer::UnMap() {
     }
     mapped_count--;
 
-    if (utils::has_flag(m_Desc.usages, GPUBufferUsageFlags::MapWrite)) {
+    if (utils::has_flag(m_Desc.usages, GPUBufferUsageFlags::MapWrite) && !m_HostCoherent) {
         if (const auto result = vmaFlushAllocation(m_Allocator, allocation, 0, interop::whole_size);
             result != VK_SUCCESS) {
             const auto error_message = fmt::format(
@@ -405,10 +426,12 @@ void VulkanBuffer::UnMap() {
         }
     }
 
-    vmaUnmapMemory(m_Allocator, allocation);
+    if (!m_MappedPtr) {
+        vmaUnmapMemory(m_Allocator, allocation);
+    }
 }
 
-VulkanImage::VulkanImage(const vk::raii::Device& device, const vk::AllocationCallbacks& callbacks, VmaAllocator allocator, const std::shared_ptr<spdlog::logger>& logger, TextureDesc desc, std::span<const std::byte> initial_data)
+VulkanImage::VulkanImage(const vk::raii::Device& device, const vk::AllocationCallbacks& callbacks, VmaAllocator allocator, const std::shared_ptr<spdlog::logger>& logger, TextureDesc desc, std::span<const std::byte> initial_data, bool host_image_copy)
     : Texture(std::move(desc)), m_Allocator(allocator), native_device(*device) {
     logger->trace("Create Texture({})...", fmt::styled(GetName(), fmt::fg(fmt::color::green)));
     {
@@ -423,7 +446,7 @@ VulkanImage::VulkanImage(const vk::raii::Device& device, const vk::AllocationCal
             throw std::invalid_argument(error_message);
         }
 
-        image        = vk::raii::Image(device, to_vk_image_create_info(m_Desc), callbacks);
+        image        = vk::raii::Image(device, to_vk_image_create_info(m_Desc, host_image_copy), callbacks);
         image_handle = **image;
         create_vk_debug_object_info(image.value(), GetName(), device);
     }
@@ -582,6 +605,15 @@ VulkanSwapChain::VulkanSwapChain(
             m_Surface = std::make_unique<vk::raii::SurfaceKHR>(instance, surface_create_info, callbacks);
         } break;
 #endif
+#if defined(__ANDROID__)
+        case utils::Window::Type::Android: {
+            auto*                           native_window = static_cast<interop::android::ANativeWindow*>(m_Desc.window.ptr);
+            vk::AndroidSurfaceCreateInfoKHR surface_create_info{
+                .window = native_window,
+            };
+            m_Surface = std::make_unique<vk::raii::SurfaceKHR>(instance, surface_create_info, callbacks);
+        } break;
+#else
         case utils::Window::Type::SDL3: {
             auto                  sdl_window = static_cast<SDL_Window*>(m_Desc.window.ptr);
             vk::SurfaceKHR::CType surface{};
@@ -592,6 +624,7 @@ VulkanSwapChain::VulkanSwapChain(
             }
             m_Surface = std::make_unique<vk::raii::SurfaceKHR>(instance, surface, callbacks);
         } break;
+#endif
         default: {
             const auto error_message = std::format("Vulkan swap chain does not support window type {}", magic_enum::enum_name(m_Desc.window.type));
             m_Logger->error(error_message);
@@ -624,10 +657,22 @@ auto VulkanSwapChain::AcquireTextureForRendering() -> utils::optional_ref<Textur
     if (m_RetirementImage != -1) {
         retirement_fence.emplace(m_Device, vk::FenceCreateInfo{}, m_Callbacks);
     }
-    auto [result, index] = m_SwapChain->acquireNextImage(
-        std::numeric_limits<std::uint64_t>::max(),
-        **acquire_semaphores.image_available,
-        retirement_fence ? **retirement_fence : vk::Fence{});
+    vk::Result    result = vk::Result::eErrorOutOfDateKHR;
+    std::uint32_t index  = 0;
+    try {
+        std::tie(result, index) = m_SwapChain->acquireNextImage(
+            std::numeric_limits<std::uint64_t>::max(),
+            **acquire_semaphores.image_available,
+            retirement_fence ? **retirement_fence : vk::Fence{});
+    } catch (const vk::OutOfDateKHRError&) {
+        result = vk::Result::eErrorOutOfDateKHR;
+    }
+    if (result == vk::Result::eErrorOutOfDateKHR) {
+        // The surface can change after the platform's size check. No image
+        // was acquired: recreate and let this frame omit its present copy.
+        Resize();
+        return {};
+    }
 
     if (result != vk::Result::eSuccess && result != vk::Result::eSuboptimalKHR) {
         throw std::runtime_error("failed to acquire next image");
@@ -660,14 +705,25 @@ void VulkanSwapChain::Present() {
     m_CurrentIndex             = -1;
     m_CurrentSemaphores        = {};
 
-    std::scoped_lock lock{queue->mutex};
-    auto             result = queue->queue.presentKHR(vk::PresentInfoKHR{
-        .waitSemaphoreCount = 1,
-        .pWaitSemaphores    = &(**presentable_semaphore),
-        .swapchainCount     = 1,
-        .pSwapchains        = &(**m_SwapChain),
-        .pImageIndices      = &index,
-    });
+    vk::Result result;
+    try {
+        std::scoped_lock lock{queue->mutex};
+        result = queue->queue.presentKHR(vk::PresentInfoKHR{
+            .waitSemaphoreCount = 1,
+            .pWaitSemaphores    = &(**presentable_semaphore),
+            .swapchainCount     = 1,
+            .pSwapchains        = &(**m_SwapChain),
+            .pImageIndices      = &index,
+        });
+    } catch (const vk::OutOfDateKHRError&) {
+        result = vk::Result::eErrorOutOfDateKHR;
+    }
+    // Resize waits on native queues, so it must run after releasing their
+    // mutex. Existing retirement keeps old presentation semaphores alive.
+    if (result == vk::Result::eErrorOutOfDateKHR) {
+        Resize();
+        return;
+    }
 
     if (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR) {
         if (!m_RetiredSwapChains.empty() && m_RetirementImage == -1) {
@@ -707,9 +763,27 @@ void VulkanSwapChain::CreateSwapChain() {
             window_size.y = rect.bottom - rect.top;
         } break;
 #endif
+#if defined(__ANDROID__)
+        case utils::Window::Type::Android: {
+            auto* nw = static_cast<interop::android::ANativeWindow*>(m_Desc.window.ptr);
+            if (!nw) {
+                m_Images.clear();
+                m_SemaphorePairs.clear();
+                m_SwapChain.reset();
+                m_RetiredSwapChains.clear();
+                m_RetirementImage = -1;
+                return;
+            }
+            window_size.x = static_cast<std::uint32_t>(std::max(0, interop::android::ANativeWindow_getWidth(nw)));
+            window_size.y = static_cast<std::uint32_t>(std::max(0, interop::android::ANativeWindow_getHeight(nw)));
+        } break;
+#else
         case utils::Window::Type::SDL3:
             window_size = get_sdl3_window_size(static_cast<SDL_Window*>(m_Desc.window.ptr));
             break;
+#endif
+        default:
+            return;
     }
 
     if (window_size.x == 0 || window_size.y == 0) {
@@ -751,7 +825,10 @@ void VulkanSwapChain::CreateSwapChain() {
         m_Size.x = surface_capabilities.currentExtent.width;
         m_Size.y = surface_capabilities.currentExtent.height;
     }
-    m_NumImages = surface_capabilities.minImageCount;
+    m_NumImages = surface_capabilities.minImageCount + 1;
+    if (surface_capabilities.maxImageCount > 0 && m_NumImages > surface_capabilities.maxImageCount) {
+        m_NumImages = surface_capabilities.maxImageCount;
+    }
 
     vk::SurfaceTransformFlagBitsKHR preTransform =
         (surface_capabilities.supportedTransforms & vk::SurfaceTransformFlagBitsKHR::eIdentity)
@@ -834,6 +911,13 @@ VulkanRenderPipeline::VulkanRenderPipeline(const vk::raii::Device& device, const
         }
     }
 
+    const bool has_color = desc.render_format != Format::UNKNOWN;
+    const bool has_depth = desc.depth_stencil_format != Format::UNKNOWN;
+    if (!has_color && !has_depth) {
+        throw std::invalid_argument(fmt::format(
+            "Pipeline({}) requires at least a color or depth-stencil format",
+            fmt::styled(GetName(), fmt::fg(fmt::color::red))));
+    }
     if (!has_vertex_shader) {
         const auto error_message = fmt::format(
             "Vertex shader is not specified for pipeline({})",
@@ -841,7 +925,7 @@ VulkanRenderPipeline::VulkanRenderPipeline(const vk::raii::Device& device, const
         logger->error(error_message);
         throw std::invalid_argument(error_message);
     }
-    if (!has_fragment_shader) {
+    if (has_color && !has_fragment_shader) {
         const auto error_message = fmt::format(
             "Fragment shader is not specified for pipeline({})",
             fmt::styled(GetName(), fmt::fg(fmt::color::red)));
@@ -895,18 +979,17 @@ VulkanRenderPipeline::VulkanRenderPipeline(const vk::raii::Device& device, const
 
     const auto assembly_state = to_vk_assembly_state(m_Desc.assembly_state);
 
-    auto vertex_input_attribute_descriptions = m_Desc.vertex_input_layout |
-                                               std::ranges::views::enumerate |
-                                               std::ranges::views::transform([](const auto& pair) {
-                                                   const auto& [location, attribute] = pair;
-                                                   return vk::VertexInputAttributeDescription{
-                                                       .location = attribute.location == std::numeric_limits<std::uint32_t>::max() ? static_cast<std::uint32_t>(location) : attribute.location,
-                                                       .binding  = attribute.binding,
-                                                       .format   = to_vk_format(attribute.format),
-                                                       .offset   = static_cast<std::uint32_t>(attribute.offset),
-                                                   };
-                                               }) |
-                                               std::ranges::to<std::pmr::vector<vk::VertexInputAttributeDescription>>();
+    std::pmr::vector<vk::VertexInputAttributeDescription> vertex_input_attribute_descriptions;
+    vertex_input_attribute_descriptions.reserve(m_Desc.vertex_input_layout.size());
+    for (std::size_t location = 0; location < m_Desc.vertex_input_layout.size(); ++location) {
+        const auto& attribute = m_Desc.vertex_input_layout[location];
+        vertex_input_attribute_descriptions.push_back(vk::VertexInputAttributeDescription{
+            .location = attribute.location == std::numeric_limits<std::uint32_t>::max() ? static_cast<std::uint32_t>(location) : attribute.location,
+            .binding  = attribute.binding,
+            .format   = to_vk_format(attribute.format),
+            .offset   = static_cast<std::uint32_t>(attribute.offset),
+        });
+    }
 
     // The sort all semantic strings according to declaration and assign Location numbers sequentially to the corresponding SPIR-V variables.
     // https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/SPIR-V.rst#implicit-location-number-assignment
@@ -950,8 +1033,8 @@ VulkanRenderPipeline::VulkanRenderPipeline(const vk::raii::Device& device, const
     const vk::PipelineColorBlendStateCreateInfo blend_state{
         .logicOpEnable   = m_Desc.blend_state.logic_operation_enable,
         .logicOp         = to_vk_logic_op(m_Desc.blend_state.logic_op),
-        .attachmentCount = 1,
-        .pAttachments    = &attachment_state,
+        .attachmentCount = has_color ? 1u : 0u,
+        .pAttachments    = has_color ? &attachment_state : nullptr,
         .blendConstants  = m_Desc.blend_state.blend_constants.data,
     };
 
@@ -989,8 +1072,8 @@ VulkanRenderPipeline::VulkanRenderPipeline(const vk::raii::Device& device, const
                 .renderPass          = nullptr,
             },
             vk::PipelineRenderingCreateInfo{
-                .colorAttachmentCount    = 1,
-                .pColorAttachmentFormats = &render_format,
+                .colorAttachmentCount    = has_color ? 1u : 0u,
+                .pColorAttachmentFormats = has_color ? &render_format : nullptr,
                 .depthAttachmentFormat   = depth_format,
                 .stencilAttachmentFormat = stencil_format,
             },
@@ -1222,9 +1305,48 @@ VulkanDescriptorIndexing::VulkanDescriptorIndexing(const vk::raii::Device& devic
     m_DescriptorSet = std::make_unique<vk::raii::DescriptorSet>(std::move(sets.front()));
 }
 
+void VulkanDescriptorIndexing::BeginUpdates() {
+    std::scoped_lock lock(m_BatchMutex);
+    ++m_BatchDepth;
+}
+
+void VulkanDescriptorIndexing::EndUpdates() {
+    std::scoped_lock lock(m_BatchMutex);
+    if (m_BatchDepth == 0) return;
+    if (--m_BatchDepth == 0 && !m_PendingWrites.empty()) {
+        m_Device.updateDescriptorSets(m_PendingWrites, {});
+        m_PendingWrites.clear();
+        m_PendingBufferInfos.clear();
+        m_PendingImageInfos.clear();
+    }
+}
+
+void VulkanDescriptorIndexing::FlushPendingWrites() const {
+    std::scoped_lock lock(m_BatchMutex);
+    if (!m_PendingWrites.empty()) {
+        m_Device.updateDescriptorSets(m_PendingWrites, {});
+        m_PendingWrites.clear();
+        m_PendingBufferInfos.clear();
+        m_PendingImageInfos.clear();
+    }
+}
+
 void VulkanDescriptorIndexing::Write(std::uint32_t index, const GPUBufferViewDesc& desc, std::uint64_t size) {
     if (size > m_MaxStorageBufferRange) throw std::invalid_argument("Storage buffer view exceeds Vulkan maxStorageBufferRange");
     const vk::DescriptorBufferInfo buffer_info{.buffer = **std::static_pointer_cast<VulkanBuffer>(desc.buffer)->buffer, .offset = desc.offset, .range = size};
+    std::scoped_lock               lock(m_BatchMutex);
+    if (m_BatchDepth > 0) {
+        auto& stored = m_PendingBufferInfos.emplace_back(buffer_info);
+        m_PendingWrites.push_back(vk::WriteDescriptorSet{
+            .dstSet          = **m_DescriptorSet,
+            .dstBinding      = 7,
+            .dstArrayElement = index,
+            .descriptorCount = 1,
+            .descriptorType  = vk::DescriptorType::eStorageBuffer,
+            .pBufferInfo     = &stored,
+        });
+        return;
+    }
     m_Device.updateDescriptorSets(
         vk::WriteDescriptorSet{
             .dstSet          = **m_DescriptorSet,
@@ -1244,6 +1366,19 @@ void VulkanDescriptorIndexing::Write(std::uint32_t index, const TextureView& vie
         .imageView   = *static_cast<const VulkanTextureView&>(view).image_view.value(),
         .imageLayout = writable ? vk::ImageLayout::eGeneral : vk::ImageLayout::eShaderReadOnlyOptimal,
     };
+    std::scoped_lock lock(m_BatchMutex);
+    if (m_BatchDepth > 0) {
+        auto& stored = m_PendingImageInfos.emplace_back(image_info);
+        m_PendingWrites.push_back(vk::WriteDescriptorSet{
+            .dstSet          = **m_DescriptorSet,
+            .dstBinding      = writable ? 3u : 2u,
+            .dstArrayElement = index,
+            .descriptorCount = 1,
+            .descriptorType  = writable ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eSampledImage,
+            .pImageInfo      = &stored,
+        });
+        return;
+    }
     m_Device.updateDescriptorSets(
         vk::WriteDescriptorSet{
             .dstSet          = **m_DescriptorSet,
@@ -1258,6 +1393,19 @@ void VulkanDescriptorIndexing::Write(std::uint32_t index, const TextureView& vie
 
 void VulkanDescriptorIndexing::Write(std::uint32_t index, const Sampler& sampler) {
     const vk::DescriptorImageInfo sampler_info{.sampler = **static_cast<const VulkanSampler&>(sampler).sampler};
+    std::scoped_lock              lock(m_BatchMutex);
+    if (m_BatchDepth > 0) {
+        auto& stored = m_PendingImageInfos.emplace_back(sampler_info);
+        m_PendingWrites.push_back(vk::WriteDescriptorSet{
+            .dstSet          = **m_DescriptorSet,
+            .dstBinding      = 0,
+            .dstArrayElement = index,
+            .descriptorCount = 1,
+            .descriptorType  = vk::DescriptorType::eSampler,
+            .pImageInfo      = &stored,
+        });
+        return;
+    }
     m_Device.updateDescriptorSets(
         vk::WriteDescriptorSet{
             .dstSet          = **m_DescriptorSet,
@@ -1271,6 +1419,7 @@ void VulkanDescriptorIndexing::Write(std::uint32_t index, const Sampler& sampler
 }
 
 void VulkanDescriptorIndexing::Bind(const vk::raii::CommandBuffer& command_buffer, vk::PipelineBindPoint bind_point) const {
+    FlushPendingWrites();
     command_buffer.bindDescriptorSets(bind_point, **m_PipelineLayout, 0, **m_DescriptorSet, {});
 }
 
@@ -1294,6 +1443,18 @@ VulkanBindlessUtils::VulkanBindlessUtils(const vk::raii::Device& device, const v
 }
 
 VulkanBindlessUtils::~VulkanBindlessUtils() = default;
+
+void VulkanBindlessUtils::BeginDescriptorUpdates() {
+    if (auto* indexing = std::get_if<std::unique_ptr<VulkanDescriptorIndexing>>(&m_Backend)) {
+        (*indexing)->BeginUpdates();
+    }
+}
+
+void VulkanBindlessUtils::EndDescriptorUpdates() {
+    if (auto* indexing = std::get_if<std::unique_ptr<VulkanDescriptorIndexing>>(&m_Backend)) {
+        (*indexing)->EndUpdates();
+    }
+}
 
 void VulkanBindlessUtils::Bind(const vk::raii::CommandBuffer& command_buffer, vk::PipelineBindPoint bind_point) const {
     std::visit([&](const auto& backend) { backend->Bind(command_buffer, bind_point); }, m_Backend);

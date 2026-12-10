@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="surf.cue.hitagi.miku"
+    android:versionCode="1"
+    android:versionName="1.0.0">
+
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="37" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-feature android:name="android.hardware.vulkan.level" android:version="1" android:required="true" />
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="4206592" android:required="true" />
+
+    <application
+        android:label="Hitagi Miku"
+        android:appCategory="game"
+        android:hasCode="true"
+        android:usesCleartextTraffic="true"
+        android:extractNativeLibs="false">
+        <profileable android:shell="true" android:enabled="true" />
+        <activity
+            android:name="surf.cue.hitagi.miku.MikuActivity"
+            android:label="Hitagi Miku"
+            android:configChanges="orientation|keyboardHidden|screenSize|smallestScreenSize|screenLayout|density"
+            android:windowSoftInputMode="adjustNothing"
+            android:screenOrientation="fullUser"
+            android:exported="true">
+            <meta-data android:name="android.app.lib_name" android:value="miku_showcase_android" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

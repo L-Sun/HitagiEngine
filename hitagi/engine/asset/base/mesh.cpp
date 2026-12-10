@@ -196,6 +196,64 @@ private:
     IndexData   m_Data;
 };
 
+struct BlendShapeVertexRange {
+    std::uint32_t offset = 0;
+    std::uint32_t count  = 0;
+};
+static_assert(sizeof(BlendShapeVertexRange) == 8);
+
+struct BlendShapeDelta {
+    std::uint32_t target_index = 0;
+    math::vec3f   position_delta{};
+    math::vec3f   normal_delta{};
+    std::uint32_t _pad = 0;
+};
+static_assert(sizeof(BlendShapeDelta) == 32);
+
+struct BlendShapeTargetInput {
+    std::pmr::string                name;
+    std::pmr::vector<std::uint32_t> vertex_indices;
+    std::pmr::vector<math::vec3f>   position_deltas;
+    std::pmr::vector<math::vec3f>   normal_deltas;  // Empty or same size as vertex_indices.
+};
+
+class BlendShapes {
+public:
+    BlendShapes(std::size_t vertex_count, std::span<const BlendShapeTargetInput> targets, std::string_view name = "");
+    static auto FromCooked(std::size_t vertex_count, std::pmr::vector<std::pmr::string> target_names,
+                           std::pmr::vector<BlendShapeVertexRange> ranges, std::pmr::vector<BlendShapeDelta> deltas,
+                           std::string_view name = "") -> std::shared_ptr<BlendShapes>;
+    BlendShapes(const BlendShapes&)            = delete;
+    BlendShapes& operator=(const BlendShapes&) = delete;
+    BlendShapes(BlendShapes&&)                 = delete;
+    BlendShapes& operator=(BlendShapes&&)      = delete;
+
+    inline auto VertexCount() const noexcept -> std::size_t { return m_VertexCount; }
+    inline auto TargetCount() const noexcept -> std::size_t { return m_TargetNames.size(); }
+    inline auto TargetNames() const noexcept -> std::span<const std::pmr::string> { return m_TargetNames; }
+    auto        FindTarget(std::string_view name) const noexcept -> std::optional<std::size_t>;
+    inline auto Ranges() const noexcept -> std::span<const BlendShapeVertexRange> { return m_Ranges; }
+    inline auto Deltas() const noexcept -> std::span<const BlendShapeDelta> { return m_Deltas; }
+    inline auto MaxPositionDeltas() const noexcept -> std::span<const float> { return m_MaxPositionDeltas; }
+    inline auto RangesGpu() const noexcept -> const std::shared_ptr<gfx::GPUBuffer>& { return m_RangesGpu; }
+    inline auto DeltasGpu() const noexcept -> const std::shared_ptr<gfx::GPUBuffer>& { return m_DeltasGpu; }
+
+    void Load(const ResourceLoadContext& context);
+    void Unload();
+    bool Equals(const BlendShapes& other) const noexcept;
+
+private:
+    BlendShapes() = default;
+    std::pmr::string                        m_Name;
+    std::size_t                             m_VertexCount = 0;
+    std::pmr::vector<std::pmr::string>      m_TargetNames;
+    std::pmr::vector<BlendShapeVertexRange> m_Ranges;
+    std::pmr::vector<BlendShapeDelta>       m_Deltas;
+    std::pmr::vector<float>                 m_MaxPositionDeltas;
+    std::shared_ptr<gfx::GPUBuffer>         m_RangesGpu;
+    std::shared_ptr<gfx::GPUBuffer>         m_DeltasGpu;
+};
+
 class Mesh : public Resource {
 public:
     struct SubMesh {
@@ -206,7 +264,8 @@ public:
     };
 
     Mesh(std::shared_ptr<VertexArray> vertices = {}, std::shared_ptr<IndexArray> indices = {},
-         std::pmr::vector<SubMesh> sub_meshes = {}, std::string_view name = "");
+         std::pmr::vector<SubMesh> sub_meshes = {}, std::string_view name = "",
+         std::shared_ptr<BlendShapes> blend_shapes = {});
     Mesh(const Mesh&)            = delete;
     Mesh& operator=(const Mesh&) = delete;
     Mesh(Mesh&&)                 = delete;
@@ -219,6 +278,7 @@ public:
     const std::pmr::vector<SubMesh>    sub_meshes;
     const std::shared_ptr<VertexArray> vertices;
     const std::shared_ptr<IndexArray>  indices;
+    const std::shared_ptr<BlendShapes> blend_shapes;
 };
 
 struct MeshComponent {
@@ -343,9 +403,165 @@ void IndexArray::Unload() {
     SetLoadState(ResourceLoadState::Unloaded);
 }
 
+BlendShapes::BlendShapes(std::size_t vertex_count, std::span<const BlendShapeTargetInput> targets, std::string_view name)
+    : m_Name(name), m_VertexCount(vertex_count) {
+    if (vertex_count == 0) throw std::invalid_argument("BlendShapes requires non-empty vertex count");
+    if (targets.empty()) throw std::invalid_argument("BlendShapes requires at least one target");
+    if (vertex_count > std::numeric_limits<std::uint32_t>::max() ||
+        targets.size() > std::numeric_limits<std::uint32_t>::max())
+        throw std::length_error("BlendShapes exceeds 32-bit limits");
+
+    m_TargetNames.reserve(targets.size());
+    m_MaxPositionDeltas.assign(targets.size(), 0.0f);
+    std::pmr::vector<std::uint32_t> counts(vertex_count, 0);
+    std::pmr::unordered_set<std::string_view> seen_names;
+    std::pmr::vector<std::uint32_t>           seen_vertex_stamp(vertex_count, 0);
+
+    const auto check_finite = [](const math::vec3f& v, const char* msg) {
+        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z))
+            throw std::invalid_argument(msg);
+    };
+
+    for (std::size_t t = 0; t < targets.size(); ++t) {
+        const auto& target = targets[t];
+        if (target.name.empty()) throw std::invalid_argument("BlendShape target requires a name");
+        m_TargetNames.push_back(target.name);
+        if (!seen_names.insert(m_TargetNames.back()).second)
+            throw std::invalid_argument("Duplicate BlendShape target name");
+        if (target.vertex_indices.size() != target.position_deltas.size())
+            throw std::invalid_argument("BlendShape vertex_indices and position_deltas size mismatch");
+        if (!target.normal_deltas.empty() && target.normal_deltas.size() != target.vertex_indices.size())
+            throw std::invalid_argument("BlendShape normal_deltas size mismatch");
+
+        const auto stamp = static_cast<std::uint32_t>(t + 1);
+        for (std::size_t i = 0; i < target.vertex_indices.size(); ++i) {
+            const auto v = target.vertex_indices[i];
+            if (v >= vertex_count) throw std::out_of_range("BlendShape vertex index out of range");
+            if (seen_vertex_stamp[v] == stamp)
+                throw std::invalid_argument("Duplicate vertex index within BlendShape target");
+            seen_vertex_stamp[v] = stamp;
+
+            const auto& pos = target.position_deltas[i];
+            check_finite(pos, "Non-finite BlendShape position delta");
+            const auto nrm = target.normal_deltas.empty() ? math::vec3f{} : target.normal_deltas[i];
+            check_finite(nrm, "Non-finite BlendShape normal delta");
+
+            if (pos.x == 0.0f && pos.y == 0.0f && pos.z == 0.0f &&
+                nrm.x == 0.0f && nrm.y == 0.0f && nrm.z == 0.0f) continue;
+
+            m_MaxPositionDeltas[t] = std::max(m_MaxPositionDeltas[t], pos.norm());
+            ++counts[v];
+        }
+    }
+
+    m_Ranges.resize(vertex_count);
+    std::uint64_t total_deltas = 0;
+    for (std::size_t v = 0; v < vertex_count; ++v) {
+        if (total_deltas > std::numeric_limits<std::uint32_t>::max())
+            throw std::length_error("BlendShape delta table exceeds 32-bit offset limit");
+        m_Ranges[v] = {.offset = static_cast<std::uint32_t>(total_deltas), .count = counts[v]};
+        total_deltas += counts[v];
+    }
+
+    m_Deltas.resize(static_cast<std::size_t>(total_deltas));
+    std::pmr::vector<std::uint32_t> write_cursor(vertex_count, 0);
+    for (std::size_t v = 0; v < vertex_count; ++v) write_cursor[v] = m_Ranges[v].offset;
+
+    for (std::size_t t = 0; t < targets.size(); ++t) {
+        const auto& target = targets[t];
+        for (std::size_t i = 0; i < target.vertex_indices.size(); ++i) {
+            const auto  v   = target.vertex_indices[i];
+            const auto& pos = target.position_deltas[i];
+            const auto  nrm = target.normal_deltas.empty() ? math::vec3f{} : target.normal_deltas[i];
+            if (pos.x == 0.0f && pos.y == 0.0f && pos.z == 0.0f &&
+                nrm.x == 0.0f && nrm.y == 0.0f && nrm.z == 0.0f) continue;
+            m_Deltas[write_cursor[v]++] = BlendShapeDelta{
+                .target_index   = static_cast<std::uint32_t>(t),
+                .position_delta = pos,
+                .normal_delta   = nrm,
+            };
+        }
+    }
+}
+
+auto BlendShapes::FromCooked(std::size_t vertex_count, std::pmr::vector<std::pmr::string> target_names,
+                             std::pmr::vector<BlendShapeVertexRange> ranges, std::pmr::vector<BlendShapeDelta> deltas,
+                             std::string_view name) -> std::shared_ptr<BlendShapes> {
+    if (vertex_count == 0 || target_names.empty() || ranges.size() != vertex_count)
+        throw std::invalid_argument("Invalid cooked BlendShapes data");
+    auto out                 = std::shared_ptr<BlendShapes>(new BlendShapes());
+    out->m_Name              = std::pmr::string(name);
+    out->m_VertexCount       = vertex_count;
+    out->m_TargetNames       = std::move(target_names);
+    out->m_Ranges            = std::move(ranges);
+    out->m_Deltas            = std::move(deltas);
+    out->m_MaxPositionDeltas.assign(out->m_TargetNames.size(), 0.0f);
+    for (const auto& d : out->m_Deltas) {
+        if (d.target_index >= out->m_TargetNames.size())
+            throw std::out_of_range("Cooked BlendShape target_index out of range");
+        out->m_MaxPositionDeltas[d.target_index] = std::max(out->m_MaxPositionDeltas[d.target_index], d.position_delta.norm());
+    }
+    return out;
+}
+
+auto BlendShapes::FindTarget(std::string_view name) const noexcept -> std::optional<std::size_t> {
+    for (std::size_t i = 0; i < m_TargetNames.size(); ++i)
+        if (m_TargetNames[i] == name) return i;
+    return std::nullopt;
+}
+
+void BlendShapes::Load(const ResourceLoadContext& context) {
+    if (m_RangesGpu && m_DeltasGpu) return;
+    m_RangesGpu = gfx::GPUBuffer::Create(
+        context.device,
+        {
+            .name   = std::pmr::string(std::format("{}-blendshape-ranges", m_Name)),
+            .size   = m_Ranges.size() * sizeof(BlendShapeVertexRange),
+            .usages = gfx::GPUBufferUsageFlags::StorageRead | gfx::GPUBufferUsageFlags::CopyDst,
+        },
+        std::as_bytes(std::span<const BlendShapeVertexRange>(m_Ranges)));
+    if (m_Deltas.empty()) {
+        const BlendShapeDelta dummy{};
+        m_DeltasGpu = gfx::GPUBuffer::Create(
+            context.device,
+            {
+                .name   = std::pmr::string(std::format("{}-blendshape-deltas", m_Name)),
+                .size   = sizeof(BlendShapeDelta),
+                .usages = gfx::GPUBufferUsageFlags::StorageRead | gfx::GPUBufferUsageFlags::CopyDst,
+            },
+            std::as_bytes(std::span<const BlendShapeDelta>(&dummy, 1)));
+    } else {
+        m_DeltasGpu = gfx::GPUBuffer::Create(
+            context.device,
+            {
+                .name   = std::pmr::string(std::format("{}-blendshape-deltas", m_Name)),
+                .size   = m_Deltas.size() * sizeof(BlendShapeDelta),
+                .usages = gfx::GPUBufferUsageFlags::StorageRead | gfx::GPUBufferUsageFlags::CopyDst,
+            },
+            std::as_bytes(std::span<const BlendShapeDelta>(m_Deltas)));
+    }
+}
+
+void BlendShapes::Unload() {
+    m_RangesGpu.reset();
+    m_DeltasGpu.reset();
+}
+
+bool BlendShapes::Equals(const BlendShapes& other) const noexcept {
+    if (m_VertexCount != other.m_VertexCount || m_TargetNames != other.m_TargetNames ||
+        m_Ranges.size() != other.m_Ranges.size() || m_Deltas.size() != other.m_Deltas.size())
+        return false;
+    return std::memcmp(m_Ranges.data(), other.m_Ranges.data(), m_Ranges.size() * sizeof(BlendShapeVertexRange)) == 0 &&
+           (m_Deltas.empty() || std::memcmp(m_Deltas.data(), other.m_Deltas.data(), m_Deltas.size() * sizeof(BlendShapeDelta)) == 0);
+}
+
 Mesh::Mesh(std::shared_ptr<VertexArray> vertices, std::shared_ptr<IndexArray> indices,
-           std::pmr::vector<SubMesh> sub_meshes, std::string_view name)
-    : Resource(Type::Mesh, name), sub_meshes(std::move(sub_meshes)), vertices(std::move(vertices)), indices(std::move(indices)) {
+           std::pmr::vector<SubMesh> sub_meshes, std::string_view name,
+           std::shared_ptr<BlendShapes> blend_shapes)
+    : Resource(Type::Mesh, name), sub_meshes(std::move(sub_meshes)), vertices(std::move(vertices)),
+      indices(std::move(indices)), blend_shapes(std::move(blend_shapes)) {
+    if (this->blend_shapes && (!this->vertices || this->blend_shapes->VertexCount() != this->vertices->Size()))
+        throw std::invalid_argument("Mesh blend shape vertex count mismatch");
     if (this->sub_meshes.empty()) return;
     if (!this->vertices || !this->indices || this->vertices->Span<VertexAttribute::Position>().empty())
         throw std::invalid_argument("Mesh requires positions and indices");
@@ -373,6 +589,7 @@ Mesh::Mesh(std::shared_ptr<VertexArray> vertices, std::shared_ptr<IndexArray> in
 void Mesh::Load(const ResourceLoadContext& context) {
     if (vertices) vertices->Load(context);
     if (indices) indices->Load(context);
+    if (blend_shapes) blend_shapes->Load(context);
     SetLoadState(ResourceLoadState::Loaded);
 }
 
@@ -380,6 +597,7 @@ void Mesh::Unload() {
     if (GetLoadState() != ResourceLoadState::Loaded) return;
     if (vertices) vertices->Unload();
     if (indices) indices->Unload();
+    if (blend_shapes) blend_shapes->Unload();
     SetLoadState(ResourceLoadState::Unloaded);
 }
 

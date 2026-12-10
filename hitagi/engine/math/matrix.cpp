@@ -89,12 +89,29 @@ struct Matrix {
         return result;
     }
     constexpr Matrix operator*(const Matrix& rhs) const noexcept {
-        Matrix       result{};
-        Vector<T, D> col_vec;
-        for (unsigned col = 0; col < D; col++) {
-            for (unsigned i = 0; i < D; i++) col_vec[i] = rhs[i][col];
-            for (unsigned row = 0; row < D; row++) {
-                result[row][col] = dot(data[row], col_vec);
+        Matrix result{};
+        if constexpr (D == 4) {
+            const auto& r0 = rhs.data[0];
+            const auto& r1 = rhs.data[1];
+            const auto& r2 = rhs.data[2];
+            const auto& r3 = rhs.data[3];
+            for (unsigned row = 0; row < 4; ++row) {
+                const T a0 = data[row][0];
+                const T a1 = data[row][1];
+                const T a2 = data[row][2];
+                const T a3 = data[row][3];
+                auto&   o  = result.data[row];
+                for (unsigned col = 0; col < 4; ++col) {
+                    o[col] = a0 * r0[col] + a1 * r1[col] + a2 * r2[col] + a3 * r3[col];
+                }
+            }
+        } else {
+            for (unsigned row = 0; row < D; ++row) {
+                for (unsigned col = 0; col < D; ++col) {
+                    T sum{};
+                    for (unsigned k = 0; k < D; ++k) sum += data[row][k] * rhs.data[k][col];
+                    result.data[row][col] = sum;
+                }
             }
         }
         return result;
@@ -102,7 +119,13 @@ struct Matrix {
 
     constexpr Vector<T, D> operator*(const Vector<T, D>& rhs) const noexcept {
         Vector<T, D> result;
-        for (unsigned row = 0; row < D; row++) result[row] = dot(data[row], rhs);
+        if constexpr (D == 4) {
+            for (unsigned row = 0; row < 4; ++row) {
+                result[row] = data[row][0] * rhs[0] + data[row][1] * rhs[1] + data[row][2] * rhs[2] + data[row][3] * rhs[3];
+            }
+        } else {
+            for (unsigned row = 0; row < D; row++) result[row] = dot(data[row], rhs);
+        }
         return result;
     }
     constexpr Matrix operator*(const T& rhs) const noexcept {

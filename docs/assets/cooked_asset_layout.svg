@@ -31,7 +31,7 @@
   <text x="80" y="78" class="title">Cooked Asset · Runtime Format</text>
   <text x="80" y="112" class="subtitle">Hitagi Engine / HTGC — Fixed records for structure; contiguous byte blocks for bulk data</text>
   <rect x="1478" y="54" width="266" height="42" rx="21" fill="#e8edf3"/>
-  <text x="1611" y="81" class="code" text-anchor="middle">v8 · Little-endian</text>
+  <text x="1611" y="81" class="code" text-anchor="middle">v9 · Little-endian</text>
 
   <text x="56" y="163" class="section">01   File Layout</text>
   <text x="1744" y="163" class="small" text-anchor="end">Low to high addresses →  ·  Not drawn to byte scale</text>
@@ -72,7 +72,7 @@
   </g>
 
   <text x="56" y="509" class="section">02   Sections and References</text>
-  <text x="1744" y="509" class="small" text-anchor="end">HTGC v8 · Node/animation/skin arrays omitted here; see the format reference</text>
+  <text x="1744" y="509" class="small" text-anchor="end">HTGC v9 · Node/animation/skin arrays omitted here; see the format reference</text>
   <rect x="56" y="530" width="1064" height="624" rx="8" class="panel"/>
   <text x="80" y="561" class="label">meta</text><text x="150" y="561" class="small">Contiguous arrays of each record type; stride = sizeof(Record)</text>
 

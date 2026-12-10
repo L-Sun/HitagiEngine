@@ -38,10 +38,12 @@ protected:
 
     virtual void Execute() = 0;
 
-    std::pmr::vector<GPUBufferEdge>       m_GPUBufferEdges;
-    std::pmr::vector<TextureEdge>         m_TextureEdges;
-    std::uint64_t                         m_AccessOwner;
-    std::pmr::unordered_set<SamplerNode*> m_Samplers;
+    std::pmr::vector<GPUBufferEdge>                      m_GPUBufferEdges;
+    std::pmr::vector<TextureEdge>                        m_TextureEdges;
+    std::pmr::unordered_map<const GPUBufferNode*, std::size_t> m_GPUBufferEdgeHeads;
+    std::pmr::unordered_map<const TextureNode*, std::size_t>   m_TextureEdgeHeads;
+    std::uint64_t                                        m_AccessOwner;
+    std::pmr::unordered_set<SamplerNode*>                m_Samplers;
 
     std::pmr::vector<gfx::GPUBufferBarrier> m_GPUBufferBarriers;
     std::pmr::vector<gfx::TextureBarrier>   m_TextureBarriers;
@@ -197,9 +199,8 @@ void RenderPassNode::Execute() {
     cmd.Begin();
     ResourceBarrier();
 
-    auto& render_target_view = Resolve(m_RenderTarget);
     cmd.BeginRendering(
-        render_target_view,
+        m_RenderTarget ? utils::make_optional_ref(Resolve(m_RenderTarget)) : std::nullopt,
         m_DepthStencil ? utils::make_optional_ref(Resolve(m_DepthStencil)) : std::nullopt,
         m_ClearRenderTarget,
         m_ClearDepthStencil);

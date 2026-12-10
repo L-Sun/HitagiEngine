@@ -12,9 +12,10 @@ int main(int argc, char** argv) {
         }
         hitagi::App app(runtime, "USDViewer");
         app.AddPlugin(hitagi::DefaultPlugins{
-            .runtime  = runtime,
-            .platform = options.app,
-            .backend  = options.backend,
+            .runtime    = runtime,
+            .platform   = options.app,
+            .backend    = options.backend,
+            .asset_root = "examples/usd-viewer/assets",
         });
         auto& world    = app.GetWorld();
         auto& graphics = world.GetResource<hitagi::gfx::GraphicsContext>();

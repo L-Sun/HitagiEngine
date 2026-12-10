@@ -55,3 +55,23 @@ TEST(FileIoManagerTest, SaveFile) {
 
     remove_temp_file(path);
 }
+
+TEST(FileIoManagerTest, VirtualMountSchemes) {
+    core::IOService file_io;
+    EXPECT_EQ(file_io.ResolvePath("engine://shaders/core/bindless.slang").generic_string(),
+              "hitagi/engine/assets/shaders/core/bindless.slang");
+    EXPECT_TRUE(file_io.Exists("engine://shaders/core/bindless.slang"));
+
+    file_io.Mount("game", "examples/usd-viewer/assets");
+    EXPECT_EQ(file_io.ResolvePath("game://studio.usda").generic_string(),
+              "examples/usd-viewer/assets/studio.usda");
+    EXPECT_TRUE(file_io.Exists("game://studio.usda"));
+
+    // Plain filesystem paths (including single-letter Windows drives) pass through untouched.
+    EXPECT_EQ(file_io.ResolvePath("tests/fixtures/test.png").generic_string(), "tests/fixtures/test.png");
+    EXPECT_EQ(file_io.ResolvePath("C:/Temp/file.bin").generic_string(), "C:/Temp/file.bin");
+
+    EXPECT_THROW((void)file_io.ResolvePath("unknown://foo.bin"), std::invalid_argument);
+    file_io.Unmount("game");
+    EXPECT_THROW((void)file_io.ResolvePath("game://studio.usda"), std::invalid_argument);
+}

@@ -1,6 +1,8 @@
 module asset.base;
 import interop.spdlog;
 import std;
+import core;
+import gfx;
 import math;
 import :image_codec;
 

@@ -35,6 +35,8 @@ public:
     virtual ~BindlessUtils() = default;
 
     virtual void DiscardBindlessHandle(BindlessHandle handle) = 0;
+    virtual void BeginDescriptorUpdates() {}
+    virtual void EndDescriptorUpdates() {}
 
     inline auto GetName() const noexcept { return std::string_view(m_Name); }
 

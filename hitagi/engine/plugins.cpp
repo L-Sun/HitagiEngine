@@ -6,6 +6,7 @@ import ecs;
 import platform;
 import gfx;
 import asset;
+import audio;
 import physics;
 import gui;
 import debugger;
@@ -43,7 +44,15 @@ struct AssetPlugin {
 
     core::IOService&      files;
     core::JobSystem&      jobs;
-    std::filesystem::path root = "assets";
+    std::filesystem::path root{};
+};
+struct AudioPlugin {
+    void Build(App& app) const {
+        if (!app.GetWorld().HasResource<audio::AudioDevice>())
+            app.GetWorld().EmplaceResource<audio::AudioDevice>(config);
+    }
+
+    audio::AudioDeviceConfig config{};
 };
 struct PhysicsPlugin {
     void Build(App& app) const { app.GetWorld().EmplaceResource<physics::PhysicsWorld>(jobs, config); }
@@ -64,11 +73,12 @@ struct DebugPlugin {
 };
 struct GuiPlugin {
     platform::PlatformHost& platform;
-    core::IOService&        files;
+    gui::ITextShaper*       text_shaper = nullptr;
+    gui::UiContextOptions  options{};
     void                    Build(App& app) const {
-        app.GetWorld().EmplaceResource<gui::GuiContext>(platform, files);
-        app.GetWorld().AddTask("Gui.Prepare", [](ecs::ResMut<gui::GuiContext> gui) { gui->PrepareFrame(); }, FrameStage::PreUpdate);
-        app.GetWorld().AddTask("Gui.Compose", [](ecs::ResMut<gui::GuiContext> gui) { gui->Compose(); }, FrameStage::Render);
+        app.GetWorld().EmplaceResource<gui::UiContext>(platform, text_shaper, options);
+        app.GetWorld().AddTask("Gui.Begin", [](ecs::ResMut<gui::UiContext> gui) { gui->BeginFrame(); }, FrameStage::PreUpdate);
+        app.GetWorld().AddTask("Gui.End", [](ecs::ResMut<gui::UiContext> gui) { gui->EndFrame(); }, FrameStage::Render);
     }
 };
 
@@ -81,12 +91,19 @@ struct DefaultPlugins {
 #else
         gfx::Device::Type::Vulkan;
 #endif
-    std::filesystem::path asset_root = "assets";
+    std::filesystem::path asset_root{};
     void                  Build(App& app) const {
         auto config    = platform;
         config.surface = backend == gfx::Device::Type::Metal ? platform::Surface::Metal : platform::Surface::Vulkan;
-        app.AddPlugins(TimePlugin{}, PlatformPlugin{.config = config}, gfx::GraphicsPlugin{.backend = backend},
-                       AssetPlugin{.files = runtime.IO(), .jobs = runtime.Jobs(), .root = asset_root}, DebugPlugin{});
+        if (!asset_root.empty()) {
+            runtime.IO().Mount("game", asset_root);
+        }
+        app.AddPlugins(
+            TimePlugin{},
+            PlatformPlugin{.config = config},
+            gfx::GraphicsPlugin{.backend = backend, .io = &runtime.IO()},
+            AssetPlugin{.files = runtime.IO(), .jobs = runtime.Jobs(), .root = asset_root},
+            DebugPlugin{});
     }
 };
 }  // namespace hitagi

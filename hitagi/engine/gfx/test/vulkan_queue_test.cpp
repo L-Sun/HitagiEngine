@@ -167,6 +167,35 @@ TEST(VulkanQueueTest, PresentAndRecreateWithSharedQueue) {
     }
 }
 
+TEST(VulkanQueueTest, SurfaceResizeBetweenAcquireAndPresentRecovers) {
+    auto          application = platform::PlatformHost::Create({.width = 64, .height = 64, .headless = true});
+    auto          device      = create_device(Device::Type::Vulkan, "ResizeDuringPresentation");
+    CommandQueues queues(*device);
+    auto          bindings  = BindlessUtils::Create(*device);
+    auto          swapchain = SwapChain::Create(*device, queues.Get(CommandType::Graphics), {.window = application->GetWindow()});
+    unsigned      rendered  = 0;
+    for (unsigned frame = 0; frame < 8; ++frame) {
+        if (frame == 3) application->ResizeWindow(128, 96);
+        auto acquired = swapchain->AcquireTextureForRendering();
+        if (!acquired) continue;  // An out-of-date acquire skips only this frame.
+        auto texture = std::shared_ptr<Texture>(&acquired->get(), [](Texture*) {});
+        auto view    = TextureView::Create(*device, *bindings, {.texture = texture, .type = TextureViewType::RenderTarget});
+        auto context = GraphicsCommandContext::Create(*device, queues, *bindings);
+        context->Begin();
+        context->ResourceBarrier({}, {}, std::array{texture->Transition(BarrierAccess::RenderTarget, TextureLayout::RenderTarget)});
+        context->BeginRendering(*view, {}, true);
+        context->EndRendering();
+        context->ResourceBarrier({}, {}, std::array{texture->Transition(BarrierAccess::Present, TextureLayout::Present)});
+        context->End();
+        queues.Get(CommandType::Graphics).Submit({{*context}});
+        if (frame == 1) application->ResizeWindow(96, 80);
+        EXPECT_NO_THROW(swapchain->Present());
+        queues.WaitIdle();
+        ++rendered;
+    }
+    EXPECT_GE(rendered, 6u);
+}
+
 TEST(VulkanSurfaceFormatTest, DisplayEncodedOutputUsesUnormRegardlessOfEnumerationOrder) {
     const std::array formats{
         vk::SurfaceFormatKHR{.format = vk::Format::eB8G8R8A8Srgb, .colorSpace = vk::ColorSpaceKHR::eSrgbNonlinear},
@@ -186,73 +215,82 @@ TEST(VulkanSurfaceFormatTest, DisplayEncodedOutputUsesUnormRegardlessOfEnumerati
 }
 
 TEST(VulkanQueueTest, PoolResetWaitsForWrappersAndActualSubmissionQueue) {
-    auto device = create_device(Device::Type::Vulkan, "PoolRetirement");
+    auto          device = create_device(Device::Type::Vulkan, "PoolRetirement");
     CommandQueues owners(*device), submitters(*device);
-    auto bindings = BindlessUtils::Create(*device);
-    auto acquire = [&] { return CommandContext::Create(*device, owners, *bindings, CommandType::Copy); };
-    auto first = acquire();
-    auto& native = static_cast<VulkanTransferCommandBuffer&>(*first);
-    auto* batch = native.command_batch.get();
-    auto buffer = *native.GetCommandBuffer();
-    auto reset_count = batch->reset_count;
-    first->Begin(); first->End();
+    auto          bindings    = BindlessUtils::Create(*device);
+    auto          acquire     = [&] { return CommandContext::Create(*device, owners, *bindings, CommandType::Copy); };
+    auto          first       = acquire();
+    auto&         native      = static_cast<VulkanTransferCommandBuffer&>(*first);
+    auto*         batch       = native.command_batch.get();
+    auto          buffer      = *native.GetCommandBuffer();
+    auto          reset_count = batch->reset_count;
+    first->Begin();
+    first->End();
     owners.NewFrame();
     auto second = acquire();
     EXPECT_NE(static_cast<VulkanTransferCommandBuffer&>(*second).command_batch.get(), batch);
-    EXPECT_EQ(batch->reset_count, reset_count); // still holding unsubmitted commands
-    auto gate = Fence::Create(*device);
+    EXPECT_EQ(batch->reset_count, reset_count);  // still holding unsubmitted commands
+    auto  gate  = Fence::Create(*device);
     auto& queue = submitters.Get(CommandType::Copy);
     queue.Submit({{std::cref(*first)}}, {{FenceWaitInfo{.fence = *gate, .value = 1}}});
     first.reset();
     owners.NewFrame();
     auto third = acquire();
     EXPECT_NE(static_cast<VulkanTransferCommandBuffer&>(*third).command_batch.get(), batch);
-    EXPECT_EQ(batch->reset_count, reset_count); // wrapper gone, GPU still pending
-    gate->Signal(1); queue.WaitIdle();
+    EXPECT_EQ(batch->reset_count, reset_count);  // wrapper gone, GPU still pending
+    gate->Signal(1);
+    queue.WaitIdle();
     owners.NewFrame();
-    auto fourth = acquire();
+    auto  fourth = acquire();
     auto& reused = static_cast<VulkanTransferCommandBuffer&>(*fourth);
     EXPECT_EQ(reused.command_batch.get(), batch);
     EXPECT_EQ(*reused.GetCommandBuffer(), buffer);
     EXPECT_GT(batch->reset_count, reset_count);
-    fourth->Begin(); fourth->End();
-    queue.Submit({{std::cref(*fourth)}}); queue.WaitIdle();
+    fourth->Begin();
+    fourth->End();
+    queue.Submit({{std::cref(*fourth)}});
+    queue.WaitIdle();
 }
 
 TEST(VulkanQueueTest, AbandonedRecordingAndUtilityCallsRecycleWholePool) {
-    auto device = create_device(Device::Type::Vulkan, "AbandonedPool");
+    auto          device = create_device(Device::Type::Vulkan, "AbandonedPool");
     CommandQueues queues(*device);
-    auto bindings = BindlessUtils::Create(*device);
-    auto acquire = [&] { return CommandContext::Create(*device, queues, *bindings, CommandType::Compute); };
-    auto first = acquire();
-    auto& native = static_cast<VulkanComputeCommandBuffer&>(*first);
-    auto* batch = native.command_batch.get();
-    auto buffer = *native.GetCommandBuffer();
-    first->Begin(); first.reset(); // no End, no Submit, no NewFrame
+    auto          bindings = BindlessUtils::Create(*device);
+    auto          acquire  = [&] { return CommandContext::Create(*device, queues, *bindings, CommandType::Compute); };
+    auto          first    = acquire();
+    auto&         native   = static_cast<VulkanComputeCommandBuffer&>(*first);
+    auto*         batch    = native.command_batch.get();
+    auto          buffer   = *native.GetCommandBuffer();
+    first->Begin();
+    first.reset();  // no End, no Submit, no NewFrame
     auto second = acquire();
     EXPECT_EQ(static_cast<VulkanComputeCommandBuffer&>(*second).command_batch.get(), batch);
     EXPECT_EQ(*static_cast<VulkanComputeCommandBuffer&>(*second).GetCommandBuffer(), buffer);
-    second->Begin(); second->End();
+    second->Begin();
+    second->End();
     queues.Get(CommandType::Compute).Submit({{std::cref(*second)}});
     queues.WaitIdle();
 }
 
 TEST(VulkanQueueTest, ConcurrentRecordingUsesSeparateThreadPools) {
-    auto device = create_device(Device::Type::Vulkan, "ThreadPools");
-    CommandQueues queues(*device);
-    auto bindings = BindlessUtils::Create(*device);
+    auto                                           device = create_device(Device::Type::Vulkan, "ThreadPools");
+    CommandQueues                                  queues(*device);
+    auto                                           bindings = BindlessUtils::Create(*device);
     std::array<std::shared_ptr<CommandContext>, 4> contexts;
-    std::array<std::exception_ptr, 4> errors;
-    std::array<std::jthread, 4> workers;
-    std::barrier start(4);
+    std::array<std::exception_ptr, 4>              errors;
+    std::array<std::jthread, 4>                    workers;
+    std::barrier                                   start(4);
     for (std::size_t i = 0; i < workers.size(); ++i) {
         workers[i] = std::jthread([&, i] {
             start.arrive_and_wait();
             try {
                 contexts[i] = CommandContext::Create(*device, queues, *bindings, CommandType::Copy);
-                contexts[i]->Begin(); contexts[i]->End();
+                contexts[i]->Begin();
+                contexts[i]->End();
                 queues.Get(CommandType::Copy).Submit({{std::cref(*contexts[i])}});
-            } catch (...) { errors[i] = std::current_exception(); }
+            } catch (...) {
+                errors[i] = std::current_exception();
+            }
         });
     }
     for (auto& worker : workers) worker.join();

@@ -1,5 +1,9 @@
 export module gfx.vulkan:utils;
+#if defined(__ANDROID__)
+import interop.android;
+#else
 import interop.sdl;
+#endif
 import interop.fmt;
 import interop.spdlog;
 import interop.vulkan;
@@ -24,11 +28,27 @@ auto custom_vk_reallocation_fn(void* p_this, void* origin_ptr, std::size_t new_s
 auto custom_vk_free_fn(void* p_this, void* ptr) -> void;
 auto custom_debug_message_fn(vk::DebugUtilsMessageSeverityFlagBitsEXT _severity, vk::DebugUtilsMessageTypeFlagsEXT _type, vk::DebugUtilsMessengerCallbackDataEXT const* p_data, void* p_logger) -> VkBool32;
 
+auto create_initial_vulkan_context() -> vk::raii::Context;
+auto create_vulkan_instance(const vk::raii::Context& context, const vk::AllocationCallbacks& allocator, spdlog::logger& logger) -> std::unique_ptr<vk::raii::Instance>;
+#ifdef HITAGI_DEBUG
+auto create_vulkan_debug_messenger(const vk::raii::Instance& instance, const vk::AllocationCallbacks& allocator, spdlog::logger& logger) -> std::unique_ptr<vk::raii::DebugUtilsMessengerEXT>;
+#endif
+auto enumerate_suitable_physical_devices(const vk::raii::Instance& instance, spdlog::logger& logger) -> std::pair<vk::raii::PhysicalDevices, bool>;
+#ifdef __ANDROID__
+auto has_custom_adreno_vulkan_driver() -> bool;
+auto create_custom_adreno_vulkan_context() -> std::optional<vk::raii::Context>;
+#endif
+
+inline auto is_adreno_physical_device(const vk::raii::PhysicalDevice& device) -> bool {
+    const auto             props = device.getProperties();
+    const std::string_view name(props.deviceName.data());
+    return props.vendorID == 0x5143u || name.find("Adreno") != std::string_view::npos;
+}
+
 inline auto compute_physical_device_score(const vk::raii::PhysicalDevice& device) noexcept {
     int score = 0;
 
     const auto device_properties = device.getProperties();
-    const auto device_features   = device.getFeatures();
 
     if (device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
         score += 1000;
@@ -36,20 +56,30 @@ inline auto compute_physical_device_score(const vk::raii::PhysicalDevice& device
 
     score += device_properties.limits.maxImageDimension2D;
 
-    if (!device_features.geometryShader) {
-        score = 0;
-    }
-
     return score;
 }
 
-inline auto supports_descriptor_heap(const vk::raii::PhysicalDevice& device) -> bool {
+inline auto has_device_extension(const vk::raii::PhysicalDevice& device, std::string_view ext_name) -> bool {
     const auto extensions = device.enumerateDeviceExtensionProperties();
-    if (!std::ranges::any_of(extensions, [](const auto& extension) {
-            return std::string_view(extension.extensionName.data()) == vk::EXTDescriptorHeapExtensionName;
-        })) return false;
+    return std::ranges::any_of(extensions, [ext_name](const auto& extension) {
+        return std::string_view(extension.extensionName.data()) == ext_name;
+    });
+}
+
+inline auto supports_descriptor_heap(const vk::raii::PhysicalDevice& device) -> bool {
+    if (!has_device_extension(device, vk::EXTDescriptorHeapExtensionName)) return false;
     return device.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceDescriptorHeapFeaturesEXT>()
         .get<vk::PhysicalDeviceDescriptorHeapFeaturesEXT>().descriptorHeap;
+}
+
+inline auto supports_host_image_copy(const vk::raii::PhysicalDevice& device) -> bool {
+    if (!has_device_extension(device, vk::EXTHostImageCopyExtensionName)) return false;
+    return device.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceHostImageCopyFeaturesEXT>()
+        .get<vk::PhysicalDeviceHostImageCopyFeaturesEXT>().hostImageCopy;
+}
+
+inline auto supports_untyped_pointers(const vk::raii::PhysicalDevice& device) -> bool {
+    return has_device_extension(device, vk::KHRShaderUntypedPointersExtensionName);
 }
 
 inline auto get_queue_create_info(const vk::raii::PhysicalDevice& device) -> std::optional<vk::DeviceQueueCreateInfo> {
@@ -90,7 +120,7 @@ inline auto is_physical_suitable(const vk::raii::PhysicalDevice& physical_device
     if (!get_queue_create_info(physical_device) || !required_extensions.empty()) return false;
     const auto  features = physical_device.getFeatures2<vk::PhysicalDeviceFeatures2,
                                                         vk::PhysicalDeviceVulkan11Features,
-                                                        vk::PhysicalDeviceVulkan12Features, vk::PhysicalDeviceVulkan13Features, vk::PhysicalDeviceHostImageCopyFeaturesEXT>();
+                                                        vk::PhysicalDeviceVulkan12Features, vk::PhysicalDeviceVulkan13Features>();
     const auto& vulkan12 = features.get<vk::PhysicalDeviceVulkan12Features>();
     return features.get<vk::PhysicalDeviceVulkan11Features>().shaderDrawParameters &&
            vulkan12.bufferDeviceAddress &&
@@ -101,7 +131,6 @@ inline auto is_physical_suitable(const vk::raii::PhysicalDevice& physical_device
            vulkan12.timelineSemaphore &&
            features.get<vk::PhysicalDeviceVulkan13Features>().synchronization2 &&
            features.get<vk::PhysicalDeviceVulkan13Features>().dynamicRendering &&
-           features.get<vk::PhysicalDeviceHostImageCopyFeaturesEXT>().hostImageCopy &&
            (supports_descriptor_heap(physical_device) ||
             (vulkan12.descriptorBindingPartiallyBound &&
              vulkan12.descriptorBindingUpdateUnusedWhilePending &&
@@ -110,11 +139,13 @@ inline auto is_physical_suitable(const vk::raii::PhysicalDevice& physical_device
              vulkan12.descriptorBindingStorageBufferUpdateAfterBind));
 }
 
+#if !defined(__ANDROID__)
 inline auto get_sdl3_window_size(SDL_Window* window) -> math::vec2u {
     int width, height;
     SDL_GetWindowSizeInPixels(window, &width, &height);
     return {static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height)};
 }
+#endif
 
 inline constexpr auto get_command_label_color(CommandType type) {
     constexpr std::array graphics_color = {0.48f, 0.76f, 0.47f, 1.0f};
@@ -455,13 +486,14 @@ inline constexpr auto to_vk_buffer_usage(GPUBufferUsageFlags usages) noexcept ->
     return vk_usages;
 }
 
-inline constexpr auto to_vk_image_usage(TextureUsageFlags usages) noexcept -> vk::ImageUsageFlags {
+inline constexpr auto to_vk_image_usage(TextureUsageFlags usages, bool host_image_copy = true) noexcept -> vk::ImageUsageFlags {
     vk::ImageUsageFlags vk_usages;
     if (utils::has_flag(usages, TextureUsageFlags::CopySrc)) {
         vk_usages |= vk::ImageUsageFlagBits::eTransferSrc;
     }
     if (utils::has_flag(usages, TextureUsageFlags::CopyDst)) {
-        vk_usages |= vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eHostTransferEXT;
+        vk_usages |= vk::ImageUsageFlagBits::eTransferDst;
+        if (host_image_copy) vk_usages |= vk::ImageUsageFlagBits::eHostTransferEXT;
     }
     if (utils::has_flag(usages, TextureUsageFlags::SRV)) {
         vk_usages |= vk::ImageUsageFlagBits::eSampled;
@@ -910,7 +942,7 @@ inline constexpr auto to_vk_image_type(const TextureDesc& desc) noexcept -> vk::
     }
 }
 
-inline constexpr auto to_vk_image_create_info(const TextureDesc& desc) noexcept -> vk::ImageCreateInfo {
+inline constexpr auto to_vk_image_create_info(const TextureDesc& desc, bool host_image_copy = true) noexcept -> vk::ImageCreateInfo {
     return {
         .imageType = to_vk_image_type(desc),
         .format    = to_vk_format(desc.format),
@@ -923,7 +955,7 @@ inline constexpr auto to_vk_image_create_info(const TextureDesc& desc) noexcept 
         .arrayLayers   = desc.array_size,
         .samples       = vk::SampleCountFlagBits::e1,
         .tiling        = vk::ImageTiling::eOptimal,
-        .usage         = to_vk_image_usage(desc.usages),
+        .usage         = to_vk_image_usage(desc.usages, host_image_copy),
         .sharingMode   = vk::SharingMode::eExclusive,
         .initialLayout = vk::ImageLayout::eUndefined,
     };
@@ -1145,5 +1177,95 @@ auto custom_debug_message_fn(vk::DebugUtilsMessageSeverityFlagBitsEXT severity, 
     }
     return error;
 }
+
+auto create_initial_vulkan_context() -> vk::raii::Context {
+#ifdef __ANDROID__
+    const auto system_vk = interop::load_system_vulkan_library();
+    if (!system_vk.get_proc_addr) {
+        throw std::runtime_error("Failed to load Android system libvulkan.so");
+    }
+    return vk::raii::Context{system_vk.get_proc_addr};
+#else
+    return vk::raii::Context{};
+#endif
+}
+
+auto create_vulkan_instance(const vk::raii::Context& context, const vk::AllocationCallbacks& allocator, spdlog::logger& logger) -> std::unique_ptr<vk::raii::Instance> {
+    logger.trace("Create Vulkan Instance...");
+    const vk::ApplicationInfo app_info{
+        .pApplicationName   = "Hitagi",
+        .applicationVersion = vk::makeVersion(0, 0, 1),
+        .pEngineName        = "Hitagi",
+        .engineVersion      = vk::makeVersion(0, 0, 1),
+        .apiVersion         = context.enumerateInstanceVersion(),
+    };
+    logger.trace("Vulkan API Version: {}.{}.{}",
+                 vk::versionMajor(app_info.apiVersion),
+                 vk::versionMinor(app_info.apiVersion),
+                 vk::versionPatch(app_info.apiVersion));
+
+    const auto instance_extensions = get_instance_extensions();
+    return std::make_unique<vk::raii::Instance>(
+        context,
+        vk::InstanceCreateInfo{
+            .pApplicationInfo        = &app_info,
+            .enabledExtensionCount   = static_cast<std::uint32_t>(instance_extensions.size()),
+            .ppEnabledExtensionNames = instance_extensions.data(),
+        },
+        allocator);
+}
+
+#ifdef HITAGI_DEBUG
+auto create_vulkan_debug_messenger(const vk::raii::Instance& instance, const vk::AllocationCallbacks& allocator, spdlog::logger& logger) -> std::unique_ptr<vk::raii::DebugUtilsMessengerEXT> {
+    logger.trace("Enable validation message logger...");
+    return std::make_unique<vk::raii::DebugUtilsMessengerEXT>(
+        instance,
+        vk::DebugUtilsMessengerCreateInfoEXT{
+            .messageSeverity =
+                vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning |
+                vk::DebugUtilsMessageSeverityFlagBitsEXT::eError,
+            .messageType =
+                vk::DebugUtilsMessageTypeFlagBitsEXT::eGeneral |
+                vk::DebugUtilsMessageTypeFlagBitsEXT::ePerformance |
+                vk::DebugUtilsMessageTypeFlagBitsEXT::eValidation,
+            .pfnUserCallback = custom_debug_message_fn,
+            .pUserData       = &logger,
+        },
+        allocator);
+}
+#endif
+
+auto enumerate_suitable_physical_devices(const vk::raii::Instance& instance, spdlog::logger& logger) -> std::pair<vk::raii::PhysicalDevices, bool> {
+    auto physical_devices = instance.enumeratePhysicalDevices();
+    logger.trace("Found {} Vulkan physical devices", physical_devices.size());
+    bool saw_adreno = false;
+    for (const auto& device : physical_devices) {
+        const auto props = device.getProperties();
+        logger.trace("\t - {} (Vulkan {}.{}.{})",
+                     props.deviceName.data(),
+                     vk::versionMajor(props.apiVersion),
+                     vk::versionMinor(props.apiVersion),
+                     vk::versionPatch(props.apiVersion));
+        if (is_adreno_physical_device(device)) {
+            saw_adreno = true;
+        }
+    }
+    std::erase_if(physical_devices, [](const auto& device) { return !is_physical_suitable(device); });
+    return {std::move(physical_devices), saw_adreno};
+}
+
+#ifdef __ANDROID__
+auto has_custom_adreno_vulkan_driver() -> bool {
+    return !interop::android::GetCachedAndroidNativeLibraryDir().empty();
+}
+
+auto create_custom_adreno_vulkan_context() -> std::optional<vk::raii::Context> {
+    const auto native_lib_dir = interop::android::GetCachedAndroidNativeLibraryDir();
+    if (native_lib_dir.empty()) return std::nullopt;
+    const auto custom_vk = interop::load_custom_adreno_vulkan_library(native_lib_dir.c_str(), native_lib_dir.c_str());
+    if (!custom_vk.get_proc_addr) return std::nullopt;
+    return vk::raii::Context{custom_vk.get_proc_addr};
+}
+#endif
 
 }  // namespace hitagi::gfx

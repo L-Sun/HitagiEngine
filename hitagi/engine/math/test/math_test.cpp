@@ -171,6 +171,35 @@ TEST(TransformTest, DecomposeTest) {
     EXPECT_VEC_EQ(_s, scaling);
 }
 
+TEST(TransformTest, GetRotationHandlesGimbalLockAndAxisRotations) {
+    const std::array cases{
+        rotate_y(deg2rad(90.0f)),
+        rotate_y(deg2rad(-90.0f)),
+        rotate_x(deg2rad(180.0f)),
+        rotate_y(deg2rad(180.0f)),
+        rotate_z(deg2rad(180.0f)),
+        rotate_y(deg2rad(90.0f)) * rotate_z(deg2rad(35.0f)),
+        rotate_y(deg2rad(-90.0f)) * rotate_x(deg2rad(42.0f)),
+    };
+    for (const auto& expected : cases) {
+        const auto rebuilt = rotate(get_rotation(expected));
+        for (std::size_t r = 0; r < 4; ++r) {
+            for (std::size_t c = 0; c < 4; ++c) {
+                EXPECT_NEAR(rebuilt[r][c], expected[r][c], 1e-5f);
+            }
+        }
+    }
+    // Perturb m[0][0] slightly negative at y=+90 deg (reproduces Z-up rotateZ=90 conjugation).
+    auto perturbed   = rotate_y(deg2rad(90.0f));
+    perturbed[0][0]  = -1e-7f;
+    perturbed[2][2]  = -1e-7f;
+    const auto fixed = rotate(get_rotation(perturbed));
+    const auto exact = rotate_y(deg2rad(90.0f));
+    for (std::size_t r = 0; r < 4; ++r)
+        for (std::size_t c = 0; c < 4; ++c)
+            EXPECT_NEAR(fixed[r][c], exact[r][c], 1e-5f);
+}
+
 TEST(ConvertTest, AxisAngleToQuaternion) {
     EXPECT_VEC_EQ(
         axis_angle_to_quaternion(vec3f(1, 0, 0), deg2rad(30.0f)),

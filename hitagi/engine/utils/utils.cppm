@@ -9,3 +9,4 @@ export import :strided_span;
 export import :soa;
 export import :logger;
 export import :uuid;
+export import :utf;
