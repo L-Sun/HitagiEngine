@@ -221,6 +221,13 @@ public:
         return JobHandle(new Job(inName, inColor, this, inJobFunction, inNumDependencies));
     }
 
+    // Required pure virtual starting in JoltPhysics v5.7.0; omit override/final to keep compatibility with older Jolt versions.
+    void CreateJobs(const char* inName, JPH::ColorArg inColor, const JobFunction& inJobFunction, JobHandle* outJobs, JPH::uint32 inNumJobs, JPH::uint32 inNumDependencies = 0) {
+        for (JPH::uint32 index = 0; index < inNumJobs; ++index) {
+            outJobs[index] = CreateJob(inName, inColor, inJobFunction, inNumDependencies);
+        }
+    }
+
 protected:
     void QueueJob(Job* inJob) final {
         QueueJobs(&inJob, 1);
